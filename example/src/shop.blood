@@ -1,0 +1,83 @@
+/// The shop itself. It has no recording code: only the `@derive` on its stock.
+namespace shop
+
+@derive(std.Json, Copy)
+pub struct NoSuchItem { pub id: u64 }
+
+/// The stock, shared by every worker.
+@derive(blackbox.Record)
+pub shareable service Stock {
+    fn left(id: u64) -> u64 fails { NoSuchItem }
+    /// Takes one and answers how many there were before.
+    fn take(id: u64) -> u64
+    fn refill(n: u64)
+}
+
+pub layer Stock.Memory(move shelf: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): Stock {
+    fn left(id: u64) -> u64 fails { NoSuchItem } {
+        if id >= 64 { fail NoSuchItem { id } }
+        std.sync.Shared.with_mutex<Vec<u64>, u64>(shelf) { mut s => s[id] }
+    }
+    fn take(id: u64) -> u64 {
+        std.sync.Shared.with_mutex<Vec<u64>, u64>(shelf) { mut s =>
+            let had = s[id]
+            if had > 0 { s[id] = had - 1 }
+            had
+        }
+    }
+    fn refill(n: u64) { std.sync.Shared.with_mutex<Vec<u64>, ()>(shelf) { mut s => for i in 0..s.len() { s[i] = n } } }
+}
+
+@derive(std.Json)
+struct Payment { card_number: str, amount: u64 }
+
+@derive(std.Json)
+struct BankReply { rate: u64, token: str }
+
+pub layer Shop(fixed: bool): http.App needs { Stock, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/buy/{id}", 1)?
+        b.add(.Get, "/refill/{n}", 2)?
+        b.add(.Post, "/pay", 3)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let arg = std.num.parse_u64(req.param(0) ?? "0") ?? 0u64
+        match req.route_id {
+            1 => buy(arg, fixed),
+            2 => { Stock.refill(arg); http.Response.text(200, "ok\n") },
+            _ => pay(req, fixed),
+        }
+    }
+}
+
+/// Bug 1: two customers can both see the last item and both take it. The second one's `had - 1` goes
+/// below zero.
+fn buy(id: u64, fixed: bool) -> http.Response needs { Stock, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let left = try { Stock.left(id)? } catch { NoSuchItem { id } => { return http.Response.text(404, "no item $id\n") } }
+    if left == 0 { return http.Response.text(409, "sold out\n") }
+    let prices = std.sys.Fs.read("prices.txt") ?? Vec.new<u8>()
+    let r = std.sys.Random.bytes(8) ?? [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let order = std.bytes.load_u64_le(r, 0)
+    let price = quote(prices, order ^ std.sys.Clock.now())
+    let had = Stock.take(id)
+    if fixed && had == 0 { return http.Response.text(409, "sold out\n") }
+    http.Response.text(200, "order $order: $price, ${had - 1} left\n")
+}
+
+/// Bug 2: the bank sometimes answers a rate of zero.
+fn pay(req: http.Request, fixed: bool) -> http.Response needs { http.Client } {
+    if req.bearer() is .None { return http.Response.text(401, "log in first\n") }
+    let p = try { std.json.decode_bytes<Payment>(req.body_bytes())? } catch { _ => { return http.Response.text(400, "bad payment\n") } }
+    let ask = http.ClientRequest.get("http://127.0.0.1:9100/rate")
+    let bank = try { http.Client.execute(ask)?.json<BankReply>()? } catch { _ => { return http.Response.text(502, "the bank is not answering\n") } }
+    if fixed && bank.rate == 0 { return http.Response.text(502, "the bank gave no rate\n") }
+    http.Response.text(200, "paid ${p.amount * 100 / bank.rate}\n")
+}
+
+@overflow(wrap)
+fn quote(prices: [u8], seed: u64) -> u64 {
+    let x = seed | 1u64
+    for i in 0..prices.len() { x = (x ^ prices[i].to_u64()) * 0x100000001B3u64 }
+    x % 10_000
+}

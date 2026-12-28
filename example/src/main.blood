@@ -1,0 +1,29 @@
+/// `shop PORT WORKERS`. Set `SHOP_FIXED=1` to run it with both bugs fixed.
+namespace shop
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        let port = if a.len() > 0 { std.num.parse_u64(a[0])?.to_u16() } else { 0u16 }
+        let workers = if a.len() > 1 { std.num.parse_u64(a[1])? } else { 1u64 }
+        let fixed = std.sys.Env.var("SHOP_FIXED") is .Some
+        let asked = blackbox.asked()
+        let shelf: Vec<u64> = [1_000_000_000u64; 64].to_vec()
+        let listener = http.listen(port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        provide { Stock.Memory(std.sync.Shared.new_mutex<Vec<u64>>(move shelf)) } {
+            std.tasks.parallel_for(workers) { _ => work(listener, fixed, asked) }
+        }
+        0
+    }
+}
+
+fn work(listener: std.os.Fd, fixed: bool, asked: str) needs { Stock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process } {
+    let bank = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(bank), blackbox.File("shop.box", asked) } {
+        provide { blackbox.Rec.Clock, blackbox.Rec.Random, blackbox.Rec.Files, blackbox.Rec.Web, Stock.Rec, Shop(fixed), blackbox.Requests } {
+            blackbox.replay_if_asked()
+            try { http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })? } catch { _ => std.sys.Stdio.eprintln("a worker stopped") }
+        }
+    }
+}

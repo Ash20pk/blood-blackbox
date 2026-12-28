@@ -1,0 +1,93 @@
+/// `@derive(blackbox.Record)` on a service writes the layer `{T}.Rec`, which records each
+/// answer and gives them back when a crash is replayed.
+namespace blackbox
+
+@deriver(
+    derive_record,
+    outputs: ["layer {T}.Rec"],
+    uses: [Box, blackbox.internal.enter, blackbox.internal.noted, blackbox.internal.noted_unit, blackbox.internal.noted_err, blackbox.internal.played, blackbox.internal.played_unit, blackbox.internal.refused, blackbox.internal.played_err, blackbox.internal.replaying],
+)
+pub trait Record {}
+
+priv fn ref_call(mut b: std.meta.Builder, callee: std.meta.Def, move types: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Call { callee, type_args: types, has_member: false, member: "", args })
+}
+
+priv fn moved(value: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Move, value } }
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let info = std.meta.def_info(s, s.target)
+    let box_def = std.meta.declared_use(s, "blackbox.Box")?
+    let enter = std.meta.declared_use(s, "blackbox.internal.enter")?
+    let replaying = std.meta.declared_use(s, "blackbox.internal.replaying")?
+    let noted = std.meta.declared_use(s, "blackbox.internal.noted")?
+    let noted_unit = std.meta.declared_use(s, "blackbox.internal.noted_unit")?
+    let noted_err = std.meta.declared_use(s, "blackbox.internal.noted_err")?
+    let played = std.meta.declared_use(s, "blackbox.internal.played")?
+    let played_unit = std.meta.declared_use(s, "blackbox.internal.played_unit")?
+    let refused = std.meta.declared_use(s, "blackbox.internal.refused")?
+    let played_err = std.meta.declared_use(s, "blackbox.internal.played_err")?
+    let rec = Vec.new<std.meta.ImplFn>()
+    match info.shape {
+        .Service { ops, mounts, .. } => {
+            if mounts.len() > 0 { fail std.meta.Refused { field: mounts[0].name.clone(), reason: "blackbox.Record can't record a service that contains another one: derive it on that service instead" } }
+            for op in ops {
+                let sig = op.sig
+                if sig.fails.len() > 1 { fail std.meta.Refused { field: sig.name.clone(), reason: "blackbox.Record needs at most one error type for each operation" } }
+                let label = "${info.name}.${sig.name}"
+                let args = Vec.new<std.meta.CallArg>()
+                for p in sig.params {
+                    if std.meta.is_inout(p.convention) { fail std.meta.Refused { field: sig.name.clone(), reason: "blackbox.Record can't record a `mut` parameter: return the new value instead" } }
+                    let v = std.meta.local(mut b, p.name)
+                    args.push(std.meta.CallArg { convention: p.convention, value: v })
+                }
+                let unit = b.types[sig.return_type.id] is .Unit
+                let fallible = sig.fails.len() == 1
+                let call = std.meta.push_expr(mut b, .Call { callee: s.target, type_args: [], has_member: true, member: sig.name.clone(), args })
+                if fallible { call = std.meta.push_expr(mut b, .Propagate { value: call }) }
+                let l1 = std.meta.str_lit(mut b, label)
+                let kept = if unit {
+                    let tail = ref_call(mut b, noted_unit, [], [std.meta.read_arg(l1)])
+                    std.meta.push_expr(mut b, .Block { stmts: [ref_call(mut b, enter, [], []), call], has_tail: true, tail })
+                } else {
+                    let tail = ref_call(mut b, noted, [sig.return_type], [std.meta.read_arg(l1), moved(call)])
+                    std.meta.push_expr(mut b, .Block { stmts: [ref_call(mut b, enter, [], [])], has_tail: true, tail })
+                }
+                let l2 = std.meta.str_lit(mut b, label)
+                let back = if unit { ref_call(mut b, played_unit, [], [std.meta.read_arg(l2)]) } else { ref_call(mut b, played, [sig.return_type], [std.meta.read_arg(l2)]) }
+                if fallible {
+                    let err_ty = std.meta.push_ty(mut b, .Named { def: sig.fails[0], args: [] })
+                    let l3 = std.meta.str_lit(mut b, label)
+                    let e = std.meta.local(mut b, "bb_err")
+                    let again = ref_call(mut b, noted_err, [err_ty], [std.meta.read_arg(l3), moved(e)])
+                    let raise = std.meta.push_expr(mut b, .Fail { value: again })
+                    let pat = std.meta.bind_pat(mut b, "bb_err")
+                    let arm = std.meta.arm(mut b, pat, raise)
+                    kept = std.meta.push_expr(mut b, .Try { body: kept, arms: [arm], pass_on: false })
+                    let ask = ref_call(mut b, refused, [], [])
+                    let l4 = std.meta.str_lit(mut b, label)
+                    let old = ref_call(mut b, played_err, [err_ty], [std.meta.read_arg(l4)])
+                    let raise_old = std.meta.push_expr(mut b, .Fail { value: old })
+                    back = std.meta.if_expr(mut b, ask, raise_old, back)
+                }
+                let ask_mode = ref_call(mut b, replaying, [], [])
+                let whole = std.meta.if_expr(mut b, ask_mode, back, kept)
+                rec.push(std.meta.ImplFn { name: sig.name.clone(), overflow: .Default, body: whole })
+            }
+        },
+        _ => fail std.meta.Refused { field: "", reason: "blackbox.Record goes on a service" },
+    }
+    let self_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let box_ty = std.meta.push_ty(mut b, .Named { def: box_def, args: [] })
+    let items: Vec<std.meta.Item> = [
+        .Layer { name: "${info.name}.Rec", params: [], needs: [self_ty, box_ty], ops: rec },
+    ]
+    .Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+/// Writes the layers for [[Record]].
+@budget(max_steps: 12000000)
+pub fn derive_record(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

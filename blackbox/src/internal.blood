@@ -1,0 +1,52 @@
+/// What the layer written by `@derive(blackbox.Record)` calls. An answer is stored as `name:json`.
+namespace blackbox.internal
+
+priv fn labelled(name: str, json: str) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(name.len() + 1 + json.len())
+    b.push_bytes(std.bytes.of_str(name))
+    b.push(':')
+    b.push_bytes(std.bytes.of_str(json))
+    b
+}
+
+priv fn take(kind: u8, name: str) -> Vec<u8> needs { blackbox.Box } {
+    let b = blackbox.Box.take(kind)
+    let n = name.len()
+    let same = b.len() > n && std.bytes.eq(b[0..n], std.bytes.of_str(name)) && b[n] == ':'
+    if !same { blackbox.Box.changed("the recording holds ${std.text.from_utf8_lossy(b)}, now it asks for $name") }
+    let out = Vec.with_capacity<u8>(b.len() - n - 1)
+    out.push_bytes(b[n + 1..b.len()])
+    out
+}
+
+pub fn enter() needs { blackbox.Box } { blackbox.Box.enter() }
+pub fn replaying() -> bool needs { blackbox.Box } { blackbox.Box.replaying() }
+
+pub fn noted<R: std.Json>(name: str, move v: R) -> R needs { blackbox.Box } {
+    blackbox.Box.leave()
+    blackbox.Box.put(blackbox.K_ANSWER, labelled(name, std.json.encode(v)))
+    v
+}
+pub fn noted_unit(name: str) needs { blackbox.Box } {
+    blackbox.Box.leave()
+    blackbox.Box.put(blackbox.K_ANSWER, labelled(name, "null"))
+}
+pub fn noted_err<E: std.Json>(name: str, move e: E) -> E needs { blackbox.Box } {
+    blackbox.Box.leave()
+    blackbox.Box.put(blackbox.K_REFUSED, labelled(name, std.json.encode(e)))
+    e
+}
+
+pub fn played<R: std.Json>(name: str) -> R needs { blackbox.Box } { decoded<R>(take(blackbox.K_ANSWER, name), name) }
+pub fn played_unit(name: str) needs { blackbox.Box } { let _ = take(blackbox.K_ANSWER, name) }
+pub fn played_err<E: std.Json>(name: str) -> E needs { blackbox.Box } { decoded<E>(take(blackbox.K_REFUSED, name), name) }
+pub fn refused() -> bool needs { blackbox.Box } { blackbox.Box.peek() == blackbox.K_REFUSED }
+
+priv fn decoded<R: std.Json>(b: [u8], name: str) -> R needs { blackbox.Box } {
+    try { std.json.decode_bytes<R>(b)? } catch {
+        _ => {
+            blackbox.Box.changed("the recorded answer of $name no longer fits its type")
+            decoded<R>(b, name)
+        }
+    }
+}

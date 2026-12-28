@@ -1,0 +1,84 @@
+/// Playback: gives a recorded request its answers again, in the same order.
+namespace blackbox
+
+/// One interrupted request.
+pub struct Crash {
+    pub request: Vec<u8>
+    pub answers: Vec<u8>
+    pub hidden: u64
+    pub problems: u64
+}
+
+/// Reads the interrupted request out of a recording.
+pub fn Crash.read(d: [u8]) -> Option<Crash> {
+    if !interrupted(d) || word(d, H_LENGTH) < 8 { return .None }
+    let end = HEAD + word(d, H_LENGTH)
+    let head = std.bytes.load_u64_le(d, HEAD)
+    let n = head >> 8
+    if (head & 255) != K_REQUEST.to_u64() || n > end - HEAD - 8 { return .None }
+    let after = HEAD + 8 + (n + 7) / 8 * 8
+    if after > end { return .None }
+    let request = Vec.with_capacity<u8>(n)
+    request.push_bytes(d[HEAD + 8..HEAD + 8 + n])
+    let answers = Vec.with_capacity<u8>(end - after)
+    answers.push_bytes(d[after..end])
+    .Some(Crash { request, answers, hidden: word(d, H_HIDDEN), problems: word(d, H_PROBLEMS) })
+}
+
+struct Reel { data: Vec<u8>, at: u64, steps: u64, on: bool }
+
+fn Reel.of(c: Option<Crash>) -> Reel {
+    let data = match c { .Some(c) => c.answers.clone(), .None => Vec.new<u8>() }
+    Reel { data, at: 0, steps: 0, on: false }
+}
+
+fn reel_on(m: std.sync.Mutex<Opened>) -> bool { std.sync.Mutex.with<Opened, bool>(m) { mut o => o.reel.on } }
+fn reel_switch(m: std.sync.Mutex<Opened>, on: bool) { std.sync.Mutex.with<Opened, ()>(m) { mut o => o.reel.on = on } }
+
+fn reel_peek(m: std.sync.Mutex<Opened>) -> u8 {
+    std.sync.Mutex.with<Opened, u8>(m) { mut o => if o.reel.at + 8 > o.reel.data.len() { 255u8 } else { o.reel.data[o.reel.at] } }
+}
+
+/// Exit codes: 0 the code got past the crash, 2 no recording, 3 the code asked for something else
+/// than it did when it was recorded, 4 the request used something the black box can't record.
+fn reel_take(m: std.sync.Mutex<Opened>, kind: u8) -> Vec<u8> needs { std.sys.Process, std.sys.Stdio } {
+    std.sync.Mutex.with<Opened, Vec<u8>>(m) { mut o =>
+        if o.reel.at + 8 > o.reel.data.len() { stop(0, "no crash: the code used all ${o.reel.steps} recorded answers and carried on") }
+        let h = std.bytes.load_u64_le(o.reel.data, o.reel.at)
+        let n = h >> 8
+        let got = (h & 255).to_u8()
+        let out = Vec.with_capacity<u8>(n)
+        out.push_bytes(o.reel.data[o.reel.at + 8..o.reel.at + 8 + n])
+        if got == K_UNSUPPORTED { stop(4, "can't replay: the request used ${std.text.from_utf8_lossy(out)}, which isn't recorded yet") }
+        if got != kind { stop(3, "the code has changed too much: step ${o.reel.steps + 1} was ${kind_name(got)}, now it asks for ${kind_name(kind)}") }
+        o.reel.at += 8 + (n + 7) / 8 * 8
+        o.reel.steps += 1
+        out
+    }
+}
+
+fn stop(code: u8, why: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("blackbox: $why")
+    std.sys.Process.exit(code)
+}
+
+pub fn kind_name(k: u8) -> str {
+    match k {
+        0 => "the request", 1 => "the time", 2 => "random bytes", 3 => "a file", 4 => "a failed file call"
+        5 => "a finished file call", 6 => "whether a file exists", 7 => "a web reply", 8 => "web reply headers"
+        9 | 10 => "a web reply body", 11 => "a failed web call", 12 => "a number of web replies", 13 => "a number about a file", 14 => "file details", 15 => "a folder list"
+        16 => "an answer from your own data", 17 => "a failure from your own data", 250 => "something not recorded"
+        _ => "something unknown"
+    }
+}
+
+/// Put this first inside the block that serves your app. Normally it does nothing. Started by
+/// `blackbox replay`, it runs the recorded request through the app and exits.
+pub fn replay_if_asked() needs { http.App, Box, std.sys.Stdio, std.sys.Process } {
+    let .Some(c) = Box.crash() else { return }
+    if c.hidden > 0 { std.sys.Stdio.eprintln("blackbox: ${c.hidden} secrets were hidden, so code that checks them can behave differently") }
+    if (c.problems & CUT) != 0 { std.sys.Stdio.eprintln("blackbox: the recording ran out of room, so the replay stops early") }
+    if (c.problems & PARALLEL) != 0 { std.sys.Stdio.eprintln("blackbox: the request did several things at once, which isn't recorded yet") }
+    let status = http.call_raw(c.request, http.Config {}).status
+    stop(0, "no crash: the app answered $status")
+}

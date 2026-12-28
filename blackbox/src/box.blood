@@ -1,0 +1,310 @@
+/// The recording file. It is mapped into memory, so the operating system keeps its contents when the
+/// program dies, and recording needs no disk writes.
+///
+/// A 128-byte head, then the answers. Head: 0 `BLACKBX2`, 8 room, 16 state (1 = handling a request),
+/// 24 length, 32 requests seen, 40 secrets hidden, 48 thread, 56 problems, 64 depth. An answer is a
+/// word `kind | size << 8`, then its bytes padded to 8.
+namespace blackbox
+
+pub const MAGIC: u64 = 0x3258_424B_4341_4C42
+pub const HEAD: u64 = 128
+pub const ROOM: u64 = 1_048_576
+
+pub const H_STATE: u64 = 16
+pub const H_LENGTH: u64 = 24
+pub const H_REQUESTS: u64 = 32
+pub const H_HIDDEN: u64 = 40
+pub const H_THREAD: u64 = 48
+pub const H_PROBLEMS: u64 = 56
+pub const H_DEPTH: u64 = 64
+
+pub const CUT: u64 = 1
+pub const PARALLEL: u64 = 2
+pub const UNSUPPORTED: u64 = 4
+
+/// How many workers can record at once, and how many old crashes are kept for each.
+const MOST_WORKERS: u64 = 1024
+const MOST_CRASHES: u64 = 20
+
+pub const K_REQUEST: u8 = 0
+pub const K_CLOCK: u8 = 1
+pub const K_RANDOM: u8 = 2
+pub const K_FILE: u8 = 3
+pub const K_FAILED: u8 = 4
+pub const K_DONE: u8 = 5
+pub const K_YES_NO: u8 = 6
+pub const K_WEB_HEAD: u8 = 7
+pub const K_WEB_HEADERS: u8 = 8
+pub const K_WEB_BODY: u8 = 9
+pub const K_WEB_LAST: u8 = 10
+pub const K_WEB_ERROR: u8 = 11
+pub const K_COUNT: u8 = 12
+pub const K_NUMBER: u8 = 13
+pub const K_DETAILS: u8 = 14
+pub const K_FOLDER: u8 = 15
+pub const K_ANSWER: u8 = 16
+pub const K_REFUSED: u8 = 17
+pub const K_UNSUPPORTED: u8 = 250
+
+/// What the recording layers talk to. While a crash is replayed they take their answers from it;
+/// otherwise they do the real thing and put the answer in it.
+pub shareable service Box {
+    fn begin(raw: [u8])
+    fn end()
+    fn put(kind: u8, data: [u8])
+    /// Starts an answer that may ask for other answers on its way. Those aren't recorded.
+    fn enter()
+    fn leave()
+    /// Whether a recorded request is being run again right now.
+    fn replaying() -> bool
+    /// The next recorded answer, which must be of `kind`.
+    fn take(kind: u8) -> Vec<u8>
+    fn peek() -> u8
+    /// Stops the replay because the code no longer matches the recording.
+    fn changed(why: str)
+    /// The crash this program was started to replay.
+    fn crash() -> Option<Crash>
+}
+
+/// Records into `path`. If the last run was interrupted, its recording is copied to
+/// `path.crash-TIME` first. If the file can't be opened, the program runs on without recording.
+///
+/// `asked` is [[asked]]`()`: started by `blackbox replay`, this hands out the recorded answers instead.
+/// Several workers can each provide it: they get a file of their own, `path`, `path.2` and so on.
+pub layer File(path: str, asked: str): Box needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let opened: std.sync.Mutex<Opened> = desk_locked(path, ROOM, Hide {}, asked)
+    defer desk_close(move opened)
+    let desk: Desk = desk_of(opened)
+    fn begin(raw: [u8]) { if desk.replay { reel_switch(opened, true) } else { desk_begin(desk, raw) } }
+    fn end() { if desk.replay { reel_switch(opened, false) } else { desk_end(desk) } }
+    fn put(kind: u8, data: [u8]) { desk_put(desk, kind, data) }
+    fn enter() { desk_depth(desk, true) }
+    fn leave() { desk_depth(desk, false) }
+    fn replaying() -> bool { desk.replay && reel_on(opened) }
+    fn take(kind: u8) -> Vec<u8> { reel_take(opened, kind) }
+    fn peek() -> u8 { reel_peek(opened) }
+    fn changed(why: str) { stop(3, "the code has changed too much: $why") }
+    fn crash() -> Option<Crash> { crash_of(opened) }
+}
+
+/// [[File]] with your own size for the recording and your own choice of what to hide.
+pub layer FileWith(path: str, asked: str, room: u64, hide: Hide): Box needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let opened: std.sync.Mutex<Opened> = desk_locked(path, room, hide, asked)
+    defer desk_close(move opened)
+    let desk: Desk = desk_of(opened)
+    fn begin(raw: [u8]) { if desk.replay { reel_switch(opened, true) } else { desk_begin(desk, raw) } }
+    fn end() { if desk.replay { reel_switch(opened, false) } else { desk_end(desk) } }
+    fn put(kind: u8, data: [u8]) { desk_put(desk, kind, data) }
+    fn enter() { desk_depth(desk, true) }
+    fn leave() { desk_depth(desk, false) }
+    fn replaying() -> bool { desk.replay && reel_on(opened) }
+    fn take(kind: u8) -> Vec<u8> { reel_take(opened, kind) }
+    fn peek() -> u8 { reel_peek(opened) }
+    fn changed(why: str) { stop(3, "the code has changed too much: $why") }
+    fn crash() -> Option<Crash> { crash_of(opened) }
+}
+
+/// The recording `blackbox replay` asked this program to run again, or `""`.
+pub fn asked() -> str needs { std.sys.Env } { std.sys.Env.var("BLACKBOX_REPLAY") ?? "" }
+
+/// What recording needs, with no lock to wait for.
+struct Desk { map: std.SharedRwHandle, room: u64, hide: Hide, replay: bool }
+
+/// The open file, or the crash being replayed and how far it has got.
+linear struct Opened {
+    map: std.SharedReadWriteMap
+    fd: Option<std.os.Fd>
+    room: u64
+    hide: Hide
+    crash: Option<Crash>
+    reel: Reel
+}
+
+fn desk_locked(path: str, room: u64, hide: Hide, asked: str) -> std.sync.Mutex<Opened> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    std.sync.Mutex.new<Opened>(desk_open(path, room, hide, asked))
+}
+
+fn desk_of(m: std.sync.Mutex<Opened>) -> Desk {
+    std.sync.Mutex.with<Opened, Desk>(m) { mut o => Desk { map: o.map.handle(), room: o.room, hide: o.hide.clone(), replay: o.crash is .Some } }
+}
+
+fn crash_of(m: std.sync.Mutex<Opened>) -> Option<Crash> { std.sync.Mutex.with<Opened, Option<Crash>>(m) { mut o => o.crash.clone() } }
+
+fn desk_close(move m: std.sync.Mutex<Opened>) needs { std.sys.Fs } {
+    let Opened { map, fd, room: _, hide: _, crash: _, reel: _ } = std.sync.Mutex.into_inner<Opened>(move m)
+    map.close() ?? ()
+    if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) }
+}
+
+fn desk_open(path: str, room: u64, hide: Hide, asked: str) -> Opened needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let size = (std.num.max(room, 4096) + 4095) / 4096 * 4096
+    if asked.len() > 0 {
+        let crash = Crash.read(std.sys.Fs.read(asked) ?? Vec.new<u8>())
+        if crash is .None { stop(2, "no interrupted request in $asked") }
+        return Opened { map: std.SharedReadWriteMap.empty(), fd: only_one(asked), room: 0, hide: hide.clone(), reel: Reel.of(crash), crash }
+    }
+    for n in 1..MOST_WORKERS + 1 {
+        let name = if n == 1 { path.clone() } else { "$path.$n" }
+        let got = try { claim(name, size)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { continue }
+            e => { std.sys.Stdio.eprintln("blackbox: not recording: $e"); break }
+        }
+        let (map, fd) = move got
+        return Opened { map: move map, fd: .Some(move fd), room: size, hide: hide.clone(), crash: .None, reel: Reel.of(.None) }
+    }
+    Opened { map: std.SharedReadWriteMap.empty(), fd: .None, room: 0, hide: hide.clone(), crash: .None, reel: Reel.of(.None) }
+}
+
+/// With several workers, one replays and the others wait here until it ends the program.
+fn only_one(file: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let fd = try { std.sys.Fs.open(file, std.sys.OpenHow.Read)? } catch { _ => { return .None } }
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        _ => {
+            std.sys.Clock.sleep(std.time.seconds(50))
+            stop(2, "$file is in use: stop the server that is writing to it first")
+        }
+    }
+    .Some(move fd)
+}
+
+/// Opens and locks one worker's file. Another worker's lock fails `WouldBlock`.
+fn claim(name: str, size: u64) -> (std.SharedReadWriteMap, std.os.Fd) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(name, std.sys.OpenHow.ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    // The lock is held from here on, so nobody else can touch the old crash while it is copied.
+    let old = std.sys.Fs.read(name)?
+    if interrupted(old) { keep(name, old)? }
+    std.sys.Fs.truncate(fd, 0)?
+    std.sys.Fs.truncate(fd, size)?
+    let map = std.sys.mmap_shm_rw_fd(fd)?
+    if map.handle().try_pin() is .Some(p) {
+        let _ = p.store_u64_le(8, size)
+        let _ = p.store_u64_le(0, MAGIC)
+        p.release()
+    }
+    (move map, move fd)
+}
+
+/// Copies an interrupted recording to a file of its own and removes the oldest copies over the limit.
+fn keep(name: str, old: [u8]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let to = "$name.crash-${std.sys.Clock.wall().ns / 1_000_000}"
+    let used = Vec.new<u8>()
+    used.push_bytes(old[0..HEAD + word(old, H_LENGTH)])
+    std.sys.Fs.write(to, used)?
+    std.sys.Stdio.eprintln("blackbox: the last run stopped in the middle of a request, recorded in $to")
+    let slash = name.rfind("/") ?? name.len()
+    let folder = if slash == name.len() { "." } else { name[0..slash + 1].clone() }
+    let start = "${if slash == name.len() { name } else { name[slash + 1..name.len()] }}.crash-"
+    let all = Vec.new<str>()
+    for e in std.sys.Fs.list(folder)? { if e.name.starts_with(start) { all.push(e.name.clone()) } }
+    all.sort()
+    let extra = if all.len() > MOST_CRASHES { all.len() - MOST_CRASHES } else { 0u64 }
+    for i in 0..extra { std.sys.Fs.remove(std.path.join(folder, all[i]))? }
+}
+
+/// Whether `d` is a recording.
+pub fn is_recording(d: [u8]) -> bool {
+    d.len() >= HEAD && std.bytes.load_u64_le(d, 0) == MAGIC && word(d, H_LENGTH) <= d.len() - HEAD
+}
+
+/// Whether `d` is a recording that stopped in the middle of a request.
+pub fn interrupted(d: [u8]) -> bool { is_recording(d) && word(d, H_STATE) == 1 }
+
+/// The word at `at` in the head of a recording.
+pub fn word(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
+
+fn desk_begin(d: Desk, raw: [u8]) {
+    if d.map.try_pin() is .Some(p) {
+        let _ = p.store_u64_le(H_LENGTH, 0)
+        let _ = p.store_u64_le(H_REQUESTS, p.load_u64_le(H_REQUESTS) + 1)
+        let _ = p.store_u64_le(H_HIDDEN, 0)
+        let _ = p.store_u64_le(H_THREAD, std.perf.thread_id())
+        let _ = p.store_u64_le(H_PROBLEMS, 0)
+        let _ = p.store_u64_le(H_DEPTH, 0)
+        let _ = p.store_u64_le(H_STATE, 1)
+        p.release()
+    }
+    desk_put(d, K_REQUEST, raw)
+}
+
+fn desk_end(d: Desk) {
+    if d.map.try_pin() is .Some(p) {
+        let _ = p.store_u64_le(H_STATE, 0)
+        p.release()
+    }
+}
+
+fn desk_depth(d: Desk, deeper: bool) {
+    if d.map.try_pin() is .Some(p) {
+        if p.load_u64_le(H_STATE) == 1 && p.load_u64_le(H_THREAD) == std.perf.thread_id() {
+            let n = p.load_u64_le(H_DEPTH)
+            let _ = p.store_u64_le(H_DEPTH, if deeper { n + 1 } else if n > 0 { n - 1 } else { 0u64 })
+        }
+        p.release()
+    }
+}
+
+fn hides(kind: u8) -> bool {
+    kind == K_REQUEST || kind == K_FILE || kind == K_WEB_HEADERS || kind == K_WEB_BODY || kind == K_WEB_LAST || kind == K_ANSWER || kind == K_REFUSED
+}
+
+/// Database pages, pictures and the like: covering parts of them would only break them.
+fn is_binary(data: [u8]) -> bool {
+    for i in 0..std.num.min(data.len(), 512) { if data[i] == 0 { return true } }
+    false
+}
+
+fn desk_put(d: Desk, kind: u8, data: [u8]) {
+    if d.map.try_pin() is .Some(p) {
+        // Outside a request (the server's own loop) there is nothing to record.
+        if p.load_u64_le(H_STATE) == 1 {
+            let flags = p.load_u64_le(H_PROBLEMS)
+            let at = p.load_u64_le(H_LENGTH)
+            if p.load_u64_le(H_THREAD) != std.perf.thread_id() {
+                // Parallel work inside one request: its order can't be replayed.
+                let _ = p.store_u64_le(H_PROBLEMS, flags | PARALLEL)
+            } else if p.load_u64_le(H_DEPTH) > 0 {
+                // Part of a bigger answer, which is recorded whole.
+            } else if (flags & CUT) != 0 || HEAD + at + 16 + data.len() > d.room {
+                let _ = p.store_u64_le(H_PROBLEMS, flags | CUT)
+            } else {
+                if kind == K_UNSUPPORTED { let _ = p.store_u64_le(H_PROBLEMS, flags | UNSUPPORTED) }
+                let o = HEAD + at
+                if hides(kind) && !d.hide.off && !(kind == K_FILE && is_binary(data)) {
+                    // Secrets are covered in a private copy, so they never reach the file.
+                    let copy = Vec.with_capacity<u8>(data.len())
+                    copy.push_bytes(data)
+                    let n = hide_secrets(mut copy, d.hide)
+                    if n > 0 { let _ = p.store_u64_le(H_HIDDEN, p.load_u64_le(H_HIDDEN) + n) }
+                    store(p, o, kind, copy)
+                } else {
+                    store(p, o, kind, data)
+                }
+                let _ = p.store_u64_le(H_LENGTH, at + 8 + (data.len() + 7) / 8 * 8)
+            }
+        }
+        p.release()
+    }
+}
+
+fn store(p: std.SharedRwPin, o: u64, kind: u8, data: [u8]) {
+    let n = data.len()
+    let _ = p.store_u64_le(o, kind.to_u64() | (n << 8))
+    let i: u64 = 0
+    while i + 8 <= n {
+        let _ = p.store_u64_le(o + 8 + i, std.bytes.load_u64_le(data, i))
+        i += 8
+    }
+    if i < n {
+        let w: u64 = 0
+        for k in 0..n - i { w |= data[i + k].to_u64() << (k * 8) }
+        let _ = p.store_u64_le(o + 8 + i, w)
+    }
+}
+
+pub fn u64_bytes(v: u64) -> [u8; 8] {
+    let b: [u8; 8] = [0u8; 8]
+    for i in 0..8 { b[i] = ((v >> (i * 8)) & 255).to_u8() }
+    b
+}

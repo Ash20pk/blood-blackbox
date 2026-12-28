@@ -1,0 +1,57 @@
+namespace blackbox
+
+priv fn hid(s: str, h: Hide) -> str {
+    let b = std.bytes.of_str(s)
+    let _ = hide_secrets(mut b, h)
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn same_after(s: str) -> bool { hid(s, Hide {}) == s }
+
+test "hides secrets in JSON" {
+    assert hid("{\"password\":\"hunter2\",\"user\":\"ann\"}", Hide {}) == "{\"password\":\"*******\",\"user\":\"ann\"}"
+    assert hid("{\"card_number\": 4111, \"n\": 5}", Hide {}) == "{\"card_number\": 1111, \"n\": 5}"
+    assert hid("{\"apiKey\":\"a\\\"b\",\"x\":1}", Hide {}) == "{\"apiKey\":\"****\",\"x\":1}"
+    assert hid("{\"card\":{\"no\":\"4111\",\"cvv\":987},\"x\":\"y\"}", Hide {}) == "{\"card\":{\"no\":\"****\",\"cvv\":111},\"x\":\"y\"}"
+    assert hid("{\"tokens\":[\"ab\",\"cd\"],\"x\":\"y\"}", Hide {}) == "{\"tokens\":[\"**\",\"**\"],\"x\":\"y\"}"
+}
+
+test "hides secrets in headers, forms, addresses and settings" {
+    assert hid("Authorization: Bearer abc\r\nHost: a\r\n", Hide {}) == "Authorization: Bearer ***\r\nHost: a\r\n"
+    assert hid("Cookie: a=1; b=xy\r\nHost: a", Hide {}) == "Cookie: **1* ****\r\nHost: a"
+    assert hid("X-Api-Key: k9\r\n", Hide {}) == "X-Api-Key: *1\r\n"
+    assert hid("GET /a?token=abc&page=2 HTTP/1.1", Hide {}) == "GET /a?token=***&page=2 HTTP/1.1"
+    assert hid("user=ann&password=a+b&x=1", Hide {}) == "user=ann&password=***&x=1"
+    assert hid("DB_PASSWORD=\"p w\"\nPORT=80", Hide {}) == "DB_PASSWORD=\"***\"\nPORT=80"
+}
+
+test "leaves ordinary values alone" {
+    assert same_after("{\"shipping\":\"fast\",\"author\":\"ann\",\"compass\":\"north\",\"cardinal\":1}")
+    assert same_after("GET /buy/3?pages=2 HTTP/1.1\r\nHost: a:80\r\n")
+    assert same_after("{\"password\":null,\"token\":true}")
+    assert same_after("")
+    assert same_after(":=:=\"")
+}
+
+test "extra names and turning it off" {
+    assert hid("{\"email\":\"a@b.c\"}", Hide.also(["email"])) == "{\"email\":\"*****\"}"
+    assert hid("{\"password\":\"x\"}", Hide.nothing()) == "{\"password\":\"x\"}"
+}
+
+test "cut-off text is safe" {
+    for s in ["password=", "\"password\":", "\"password\":\"ab", "\"password\":\"ab\\", "\"password\":{\"a\":\"b", "\"password\":[1,", "token: ", "=x", "\"\":1"] {
+        assert hid(s, Hide {}).len() == s.len()
+    }
+}
+
+test "junk isn't a recording" {
+    assert !is_recording([1u8, 2u8, 3u8])
+    let junk = Vec.new<u8>()
+    for i in 0..200 { junk.push(255u8) }
+    assert !is_recording(junk)
+    junk = Vec.new<u8>()
+    junk.push_bytes(u64_bytes(MAGIC))
+    for i in 0..200 { junk.push(255u8) }
+    assert !interrupted(junk)
+    assert Crash.read(junk) is .None
+}

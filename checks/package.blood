@@ -1,0 +1,8 @@
+/// Tests that need a real disk, kept out of the package people install.
+Package {
+    name: "checks", version: "0.1.0"
+    deps: [
+        Dep { name: "blackbox", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

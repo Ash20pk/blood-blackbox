@@ -1,0 +1,128 @@
+/// The `blackbox` command.
+namespace blackbox_cli
+
+const HELP: str = "blackbox: replay crashed requests of a Blood web server
+
+  blackbox add [FOLDER]           add recording to your app (--dry-run shows the changes only)
+  blackbox list [FILE...]         what is in the recordings
+  blackbox show [FILE...]         what the interrupted requests received
+  blackbox replay APP [FILE...]   run the interrupted requests through your app again
+  blackbox help                   this text
+
+Without FILE, list, show and replay use every recording in this folder.
+"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() == 0 { out(HELP); return 2 }
+        match a[0] {
+            "help" | "--help" | "-h" => { out(HELP); 0 }
+            "add" => add(a[1..a.len()])
+            "list" => { for f in files(a, 1) { list(f) }; 0 }
+            "show" => { for f in files(a, 1) { show(f) }; 0 }
+            "replay" => {
+                if a.len() < 2 { out("blackbox replay needs your built app: blackbox replay ./app\n"); return 2 }
+                replay_all(a[1], files(a, 2))
+            }
+            _ => { out("blackbox: there is no `${a[0]}` command\n\n$HELP"); 2 }
+        }
+    }
+}
+
+/// The files named from argument `from` on, or every recording in this folder.
+fn files(a: [str], from: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let all = Vec.new<str>()
+    if a.len() > from {
+        for i in from..a.len() { all.push(a[i].clone()) }
+    } else {
+        for e in std.sys.Fs.list(".") ?? Vec.new<std.sys.DirEntry>() { if e.name.contains(".box") { all.push(e.name.clone()) } }
+        all.sort()
+    }
+    let good = Vec.new<str>()
+    for f in all {
+        if blackbox.is_recording(std.sys.Fs.read(f) ?? Vec.new<u8>()) { good.push(f.clone()) } else if a.len() > from { std.sys.Stdio.eprintln("blackbox: $f isn't a recording") }
+    }
+    if good.len() == 0 { std.sys.Stdio.eprintln("blackbox: no recordings found") }
+    good
+}
+
+fn out(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(s) ?? () }
+
+fn problems(p: u64) -> str {
+    let s = ""
+    if (p & blackbox.CUT) != 0 { s.push(", ran out of room") }
+    if (p & blackbox.PARALLEL) != 0 { s.push(", did several things at once") }
+    if (p & blackbox.UNSUPPORTED) != 0 { s.push(", used something not recorded") }
+    s
+}
+
+fn list(file: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let d = std.sys.Fs.read(file) ?? Vec.new<u8>()
+    if !blackbox.is_recording(d) { return }
+    let state = if blackbox.interrupted(d) { "INTERRUPTED" } else { "fine" }
+    out("$file: ${blackbox.word(d, blackbox.H_REQUESTS)} requests, last one $state, ${blackbox.word(d, blackbox.H_LENGTH)} bytes, ${blackbox.word(d, blackbox.H_HIDDEN)} secrets hidden${problems(blackbox.word(d, blackbox.H_PROBLEMS))}\n")
+}
+
+fn short(b: [u8]) -> str {
+    let n = std.num.min(b.len(), 160)
+    let clean = Vec.with_capacity<u8>(n)
+    for i in 0..n { clean.push(if b[i] < 32 || b[i] > 126 { ' ' } else { b[i] }) }
+    let s = std.text.from_utf8_lossy(clean)
+    if b.len() > n { "$s... (${b.len()} bytes)" } else { s }
+}
+
+fn show(file: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let .Some(c) = blackbox.Crash.read(std.sys.Fs.read(file) ?? Vec.new<u8>()) else { return }
+    out("$file\n  request: ${short(c.request)}\n")
+    let at: u64 = 0
+    let step: u64 = 1
+    while at + 8 <= c.answers.len() {
+        let h = std.bytes.load_u64_le(c.answers, at)
+        let n = h >> 8
+        let k = (h & 255).to_u8()
+        let v = c.answers[at + 8..at + 8 + n]
+        let text = if k == blackbox.K_CLOCK || k == blackbox.K_WEB_HEAD || k == blackbox.K_COUNT { "${std.bytes.load_u64_le(v, 0)}" }
+            else if k == blackbox.K_RANDOM { "$n bytes" } else { short(v) }
+        out("  $step. ${blackbox.kind_name(k)}: $text\n")
+        at += 8 + (n + 7) / 8 * 8
+        step += 1
+    }
+    out("  then it stopped\n")
+}
+
+/// 0 when no request crashed again, 1 when one did, 3 or 4 when one couldn't be replayed.
+fn replay_all(app: str, files: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let worst: u8 = 0
+    let ran: u64 = 0
+    for f in files {
+        let .Some(c) = blackbox.Crash.read(std.sys.Fs.read(f) ?? Vec.new<u8>()) else { continue }
+        ran += 1
+        let r = try { run(app, [], "", "BLACKBOX_REPLAY", f)? } catch { e => { std.sys.Stdio.eprintln("blackbox: couldn't start $app: $e"); return 2 } }
+        let (word, code) = match r.status {
+            .Code { code: 0 } => ("PASSED", 0u8), .Code { code: 2 } => ("COULDN'T START", 2u8), .Code { code: 3 } => ("CODE CHANGED", 3u8)
+            .Code { code: 4 } => ("CAN'T REPLAY", 4u8), _ => ("CRASHED AGAIN", 1u8)
+        }
+        out("$word  ${first_line(c.request)}  ($f)\n${r.stderr}")
+        if code > worst { worst = code }
+    }
+    if ran == 0 { out("No interrupted requests: nothing crashed.\n") }
+    worst
+}
+
+/// Runs a program with one more environment variable.
+fn run(program: str, args: Vec<str>, cwd: str, key: str, value: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let env = Vec.new<str>()
+    for e in std.sys.Env.vars_bytes() {
+        let k = std.text.from_utf8_lossy(e.key.view_of())
+        if k != key { env.push("$k=${std.text.from_utf8_lossy(e.value.view_of())}") }
+    }
+    env.push("$key=$value")
+    std.sys.Process.run_status(std.sys.Command { program: program.clone(), args: args.clone(), cwd: cwd.clone(), env: .Some(env), stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000 })?
+}
+
+fn first_line(b: [u8]) -> str {
+    let n: u64 = 0
+    while n < b.len() && b[n] != '\r' { n += 1 }
+    short(b[0..n])
+}

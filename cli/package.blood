@@ -1,0 +1,5 @@
+/// The `blackbox` command.
+Package {
+    name: "blackbox_cli", version: "0.1.0"
+    deps: [Dep { name: "blackbox", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+}

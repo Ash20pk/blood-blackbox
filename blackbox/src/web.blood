@@ -1,0 +1,134 @@
+/// Records replies to the web calls a request makes, and replays them without the network.
+namespace blackbox
+
+/// Records replies to `http.Client` calls. While a crash is replayed, nothing is sent.
+pub layer Rec.Web: http.Client needs { http.Client, Box } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if Box.replaying() {
+            if Box.peek() == K_WEB_ERROR { fail played_web_error(req.method, req.url) }
+            let (status, headers) = played_head()
+            return http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, 1, 1))
+        }
+        Box.enter()
+        let r = try { http.Client.open(req)? } catch { e => { Box.leave(); note_web_error(e); fail e } }
+        Box.leave()
+        note_head(r.status, r.headers)
+        r
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        if Box.replaying() {
+            if Box.peek() == K_WEB_ERROR { fail played_web_error(.Get, "") }
+            let done = Box.peek() == K_WEB_LAST
+            return http.ClientBodyChunk { data: Box.take(if done { K_WEB_LAST } else { K_WEB_BODY }), done }
+        }
+        Box.enter()
+        let c = try { http.Client.read_body(mut handle, max_bytes)? } catch { e => { Box.leave(); note_web_error(e); fail e } }
+        Box.leave()
+        Box.put(if c.done { K_WEB_LAST } else { K_WEB_BODY }, c.data)
+        c
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if Box.replaying() { let _ = http.BodyHandle.unpack(cap, move handle); return }
+        Box.enter()
+        defer Box.leave()
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        if Box.replaying() { return played_all(reqs) }
+        Box.enter()
+        let all = http.Client.execute_all(reqs, max_in_flight)
+        Box.leave()
+        Box.put(K_COUNT, u64_bytes(all.len()))
+        for r in all {
+            match r {
+                .Ok(v) => { note_head(v.status, v.headers); Box.put(K_WEB_LAST, v.body) },
+                .Err(e) => note_web_error(e),
+            }
+        }
+        all
+    }
+}
+
+priv fn played_all(reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { Box } {
+    let n = std.bytes.load_u64_le(Box.take(K_COUNT), 0)
+    if n != reqs.len() { Box.changed("it made $n web calls at once, now it makes ${reqs.len()}") }
+    let out = Vec.new<Result<http.ClientResponse, http.ClientError>>()
+    for req in reqs {
+        if Box.peek() == K_WEB_ERROR {
+            out.push(.Err(played_web_error(req.method, req.url)))
+        } else {
+            let (status, headers) = played_head()
+            out.push(.Ok(http.ClientResponse { status, headers, body: Box.take(K_WEB_LAST), method: req.method, url: req.url.clone() }))
+        }
+    }
+    out
+}
+
+priv fn note_head(status: u16, headers: http.ClientHeaders) needs { Box } {
+    Box.put(K_WEB_HEAD, u64_bytes(status.to_u64()))
+    let b = Vec.new<u8>()
+    for h in headers.entries() {
+        b.push_bytes(std.bytes.of_str(h.name))
+        b.push_bytes(b": ")
+        b.push_bytes(h.value)
+        b.push_bytes(b"\r\n")
+    }
+    Box.put(K_WEB_HEADERS, b)
+}
+
+priv fn played_head() -> (u16, http.ClientHeaders) needs { Box } {
+    let status = std.bytes.load_u64_le(Box.take(K_WEB_HEAD), 0).to_u16()
+    let b = Box.take(K_WEB_HEADERS)
+    let headers = http.ClientHeaders.new()
+    let at: u64 = 0
+    while at < b.len() {
+        let end = at
+        while end < b.len() && b[end] != '\r' { end += 1 }
+        let mid = at
+        while mid < end && b[mid] != ':' { mid += 1 }
+        if mid + 2 <= end { headers.append_bytes(std.text.from_utf8_lossy(b[at..mid]), b[mid + 2..end]) ?? () }
+        at = end + 2
+    }
+    (status, headers)
+}
+
+priv fn note_web_error(e: http.ClientError) needs { Box } {
+    let (tag, a, b): (u8, str, str) = match e {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { detail } => (1u8, detail.clone(), ""),
+            .Insecure => (2u8, "", ""),
+            .PrivateAddress { host, addr } => (3u8, host.clone(), addr.clone()),
+            .Connect { detail } => (4u8, detail.clone(), ""),
+            .Dns { host, detail } => (5u8, host.clone(), detail.clone()),
+            .Timeout { phase } => (6u8 + match phase { .Connect => 0u8, .Header => 1u8, .Idle => 2u8, .Total => 3u8 }, "", ""),
+            .Cancelled => (10u8, "", ""),
+            .Transport { detail } => (11u8, detail.clone(), ""),
+            .BodyRead { detail } => (12u8, detail.clone(), ""),
+            _ => (0u8, "", ""),
+        },
+        _ => (0u8, "", ""),
+    }
+    if tag == 0 { not_recorded("a web call that failed in an unusual way"); return }
+    let out = Vec.new<u8>()
+    out.push(tag)
+    out.push_bytes(u64_bytes(a.len()))
+    out.push_bytes(std.bytes.of_str(a))
+    out.push_bytes(std.bytes.of_str(b))
+    Box.put(K_WEB_ERROR, out)
+}
+
+priv fn played_web_error(method: http.Method, url: str) -> http.ClientError needs { Box } {
+    let d = Box.take(K_WEB_ERROR)
+    let n = std.bytes.load_u64_le(d, 1)
+    let a = std.text.from_utf8_lossy(d[9..9 + n])
+    let b = std.text.from_utf8_lossy(d[9 + n..d.len()])
+    let kind: http.RequestError = match d[0] {
+        1 => .InvalidUrl { detail: a }, 2 => .Insecure, 3 => .PrivateAddress { host: a, addr: b }, 4 => .Connect { detail: a }
+        5 => .Dns { host: a, detail: b }, 6 => .Timeout { phase: .Connect }, 7 => .Timeout { phase: .Header }
+        8 => .Timeout { phase: .Idle }, 9 => .Timeout { phase: .Total }, 10 => .Cancelled, 11 => .Transport { detail: a }
+        _ => .BodyRead { detail: a }
+    }
+    .Request { method, url: url.clone(), kind }
+}

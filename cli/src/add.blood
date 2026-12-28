@@ -1,0 +1,716 @@
+/// `blackbox add`: finds where an app is served, wraps it with recording, and checks the result with
+/// the compiler. If the app no longer compiles, every file goes back to how it was.
+namespace blackbox_cli
+
+const HOME: str = "https://github.com/Ash20pk/blood-blackbox"
+const TAG: str = "v0.1.0"
+const CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+/// How often the compiler's advice is followed before giving up.
+const TRIES: u64 = 40
+
+const ADD_HELP: str = "blackbox add [FOLDER]    add recording to the app in FOLDER (this folder if you leave it out)
+
+  --dry-run    show the changes, check that they compile, and put everything back
+  --from URL   take the blackbox package from another Git address (URL or URL@TAG)
+
+Set BLOOD to use a compiler that isn't on your PATH.
+"
+
+struct Edit { file: u64, at: u64, end: u64, text: str, about: str }
+
+/// A file as it was before the first change.
+struct Saved { path: str, text: Option<str> }
+
+struct Project {
+    root: str
+    blood: str
+    from: str
+    tag: str
+    sources: Vec<Source>
+    decls: Vec<Decl>
+    provides: Vec<Provide>
+}
+
+/// What the compiler has taught us so far.
+struct Learned {
+    /// Services that can't be recorded, and why.
+    blocked: Vec<(str, str)>
+    /// Types that need `@derive(std.Json)`.
+    json: Vec<str>
+    /// Functions that must pass a service on: function, service.
+    needs: Vec<(str, str)>
+}
+
+struct Plan { edits: Vec<Edit>, records: Vec<str>, warnings: Vec<str>, sites: Vec<u64> }
+
+fn add(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let folder = "."
+    let dry = false
+    let from = HOME.clone()
+    let tag = TAG.clone()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--help" || a == "-h" { out(ADD_HELP); return 0 }
+        if a == "--dry-run" { dry = true }
+        else if a == "--from" && i + 1 < args.len() {
+            i += 1
+            let url = args[i].clone()
+            let at = url.rfind("@") ?? 0u64
+            let slash = url.rfind("/") ?? 0u64
+            if at > slash { from = url[0..at].clone(); tag = url[at + 1..url.len()].clone() } else { from = url }
+        }
+        else if a.starts_with("-") { out("blackbox add: there is no option `$a`\n\n$ADD_HELP"); return 2 }
+        else { folder = a }
+        i += 1
+    }
+    if !(std.sys.Fs.exists("$folder/package.blood") ?? false) && !(std.sys.Fs.exists("$folder/workspace.blood") ?? false) {
+        out("blackbox add: no package.blood in ${if folder == "." { "this folder" } else { folder }}. Run it in your app's folder, or name the folder: blackbox add path/to/app\n")
+        return 2
+    }
+    let p = Project { root: folder.clone(), blood: std.sys.Env.var("BLOOD") ?? "blood", from, tag, sources: [], decls: [], provides: [] }
+    read_all(mut p, folder, 0)
+    for s in p.sources {
+        if s.text.contains("blackbox.Requests") { out("Black box is already in this app, in ${s.path}.\n"); return 0 }
+    }
+    for f in 0..p.sources.len() {
+        for d in declarations(p.sources[f], f) { p.decls.push(d.clone()) }
+        for x in provides(p.sources[f], f) { p.provides.push(x.clone()) }
+    }
+    let sites = find_sites(p)
+    if sites.len() == 0 { return no_site(p) }
+    out("Checking that the app compiles as it is... ")
+    let (fine, before) = compile(p)
+    if !fine { out("it doesn't, so nothing was changed. The compiler says:\n\n${head(before, 20)}\n"); return 1 }
+    out("yes.\nAdding the black box and checking again... ")
+    let saved = Vec.new<Saved>()
+    let learned = Learned { blocked: [], json: [], needs: first_needs(p, sites) }
+    let last = ""
+    if install(p, sites, mut saved) is .Some(why) {
+        restore(saved)
+        out("couldn't add the blackbox package, so nothing was changed:\n\n${head(why, 20)}\n")
+        return 1
+    }
+    for n in 0..TRIES {
+        let plan = make_plan(p, sites, learned)
+        write_plan(p, plan, mut saved)
+        let (ok, text) = compile(p)
+        if ok {
+            out("it compiles.\n\n")
+            report(p, plan)
+            report_setup(p, saved)
+            if dry { restore(saved); out("\nThis was a dry run: every file is back to how it was.\n") } else { next_steps(p, plan) }
+            return 0
+        }
+        last = text
+        if !learn(p, text, plan, mut learned, mut saved) { break }
+    }
+    restore(saved)
+    out("it no longer compiles, so every file is back to how it was. The compiler says:\n\n${head(last, 24)}\n\nThe README shows how to add it by hand.\n")
+    1
+}
+
+/// `main` has everything. Any other function that serves the app must be handed what the recording
+/// file needs; the compiler then names the functions that call it.
+fn first_needs(p: Project, sites: [u64]) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for i in sites {
+        let x = p.provides[i]
+        let .Some(f) = function_at(p, x.file, x.at) else { continue }
+        let d = p.decls[f]
+        if d.word == "fn" && d.name == "main" { continue }
+        for s in ["std.sys.Fs", "std.sys.Clock", "std.sys.Env", "std.sys.Stdio", "std.sys.Process"] {
+            if !d.needs.contains(s) && !out.any({ n => n.0 == full_name(d) && n.1 == s }) { out.push((full_name(d), s.clone())) }
+        }
+    }
+    out
+}
+
+/// The function that holds the text at `at`.
+fn function_at(p: Project, file: u64, at: u64) -> Option<u64> {
+    for i in 0..p.decls.len() {
+        let d = p.decls[i]
+        if (d.word == "fn" || d.word == "layer") && d.file == file && d.at < at && closing(p.sources[file].mask, d.open) > at { return .Some(i) }
+    }
+    .None
+}
+
+fn head(s: str, lines: u64) -> str {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '\n' { n += 1; if n == lines { return "${s[0..i]}\n..." } } }
+    s.clone()
+}
+
+/// Reads every source file under `dir`, skipping hidden folders and tests.
+fn read_all(mut p: Project, dir: str, depth: u64) needs { std.sys.Fs } {
+    if depth > 12 { return }
+    let list = std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>()
+    list.sort_by({ a, b => a.name.cmp(b.name) })
+    for e in list {
+        let path = "$dir/${e.name}"
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        match e.kind {
+            .Dir => read_all(mut p, path, depth + 1),
+            .File => {
+                let is_test = e.name.ends_with("_tests.blood") || e.name == "tests.blood" || e.name.ends_with("_spec.blood")
+                if e.name.ends_with(".blood") && !is_test && e.name != "package.blood" && e.name != "workspace.blood" {
+                    let text = std.sys.Fs.read_text(path) ?? ""
+                    if text.len() > 0 { p.sources.push(read_source(path, text)) }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// What an entry of a `provide` list has to do with the app.
+enum Role { App, Generated { service: str }, OnTop, Other }
+
+fn is_app(s: str) -> bool { s == "http.App" }
+
+fn role(p: Project, x: Provide, e: (u64, u64)) -> Role {
+    let src = p.sources[x.file]
+    let name = entry_name(src, e)
+    if find_decl(p.decls, "layer", name, src.ns) is .Some(i) {
+        let d = p.decls[i]
+        if d.services.any({ s => is_app(s) }) { return .App }
+        if d.needs.any({ s => is_app(s) }) { return .OnTop }
+        return .Other
+    }
+    if name.ends_with(".Http.App") {
+        let service = name[0..name.len() - 9].clone()
+        if find_decl(p.decls, "service", service, src.ns) is .Some(_) { return .Generated { service } }
+    }
+    if name.starts_with("http.Call.") { return .OnTop }
+    .Other
+}
+
+/// The `provide` blocks that hold an app. Those that start the server inside win over the rest.
+fn find_sites(p: Project) -> Vec<u64> {
+    let some = Vec.new<u64>()
+    let serving = Vec.new<u64>()
+    for i in 0..p.provides.len() {
+        let x = p.provides[i]
+        let has = x.items.any({ e => match role(p, x, e) { .App => true, .Generated { .. } => true, _ => false } })
+        if !has { continue }
+        some.push(i)
+        if serves(p.sources[x.file], x.body, x.body_end) { serving.push(i) }
+    }
+    if serving.len() > 0 { serving } else { some }
+}
+
+fn serves(src: Source, from: u64, to: u64) -> bool {
+    for i in from..to { if is_word(src.mask, i, "http.serve") || is_word(src.mask, i, "http.serve_with") || is_word(src.mask, i, "http.serve_on") || is_word(src.mask, i, "http.serve_on_signals") { return true } }
+    false
+}
+
+fn no_site(p: Project) -> u8 needs { std.sys.Stdio } {
+    for s in p.sources {
+        for i in 0..s.mask.len() {
+            for w in ["http.serve_exchange", "http.serve_exchange_on", "http.serve_handler", "http.serve_on_signals_handler", "http.serve_on_signals_handler_plain", "http.serve_snapshots"] {
+                if is_word(s.mask, i, w) {
+                    out("blackbox add: this app starts with `$w` (${s.path}:${line_of(s, i)}).\nThe black box only works with apps served by http.serve, serve_with, serve_on or serve_on_signals so far. Nothing was changed.\n")
+                    return 1
+                }
+            }
+        }
+    }
+    out("blackbox add: found no web app here. It looks for a `provide { .. }` that holds a layer of `http.App`. Nothing was changed.\n")
+    1
+}
+
+fn compile(p: Project) -> (bool, str) needs { std.sys.Process, std.sys.Env } { blood(p, p.root, ["check", "--no-color", "--all-errors"]) }
+
+fn blood(p: Project, dir: str, args: Vec<str>) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
+    try {
+        let r = run(p.blood, args, dir, "BLACKBOX_ADD", "1")?
+        (r.status is .Code { code: 0 }, "${r.stdout}${r.stderr}")
+    } catch { e => (false, "couldn't run the compiler `${p.blood}`: $e. Set BLOOD to where it is.") }
+}
+
+fn keep_copy(path: str, mut saved: Vec<Saved>) needs { std.sys.Fs } {
+    if saved.any({ s => s.path == path }) { return }
+    let there = std.sys.Fs.exists(path) ?? false
+    saved.push(Saved { path: path.clone(), text: if there { .Some(std.sys.Fs.read_text(path) ?? "") } else { .None } })
+}
+
+fn restore(saved: [Saved]) needs { std.sys.Fs, std.sys.Stdio } {
+    for s in saved {
+        let r = match s.text { .Some(t) => try std.sys.Fs.write(s.path, std.bytes.of_str(t)), .None => if std.sys.Fs.exists(s.path) ?? false { try std.sys.Fs.remove(s.path) } else { Result.Ok<(), std.sys.IoError>(()) } }
+        if r is .Err(e) { std.sys.Stdio.eprintln("blackbox: couldn't put ${s.path} back: $e") }
+    }
+}
+
+/// The folder of the package that owns `path`.
+fn package_of(p: Project, path: str) -> str needs { std.sys.Fs } {
+    let dir = path.clone()
+    while true {
+        let cut = dir.rfind("/") ?? 0u64
+        if cut == 0 { break }
+        dir = dir[0..cut].clone()
+        if std.sys.Fs.exists("$dir/package.blood") ?? false { return dir }
+        if dir == p.root { break }
+    }
+    p.root.clone()
+}
+
+/// Adds the package to every `package.blood` that needs it. Answers what went wrong, if anything.
+fn install(p: Project, sites: [u64], mut saved: Vec<Saved>) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dirs = Vec.new<str>()
+    for i in sites { let d = package_of(p, p.sources[p.provides[i].file].path); if !dirs.contains(d) { dirs.push(d) } }
+    let space = std.sys.Fs.exists("${p.root}/workspace.blood") ?? false
+    for d in dirs { add_dep(p, d, mut saved) }
+    keep_copy("${p.root}/package.lock", mut saved)
+    let holder = if space { "${p.root}/workspace.blood" } else { "${p.root}/package.blood" }
+    keep_copy(holder, mut saved)
+    for n in 0..8 {
+        let (ok, text) = blood(p, p.root, ["pkg", "lock"])
+        if ok { return .None }
+        // The compiler prints the exact `Grant` lines it wants.
+        let have = std.sys.Fs.read_text(holder) ?? ""
+        let more = Vec.new<str>()
+        for line in text.split("\n") {
+            let at = line.find("Grant {") ?? line.len()
+            if at < line.len() { let g = line[at..line.len()].trim().clone(); if !have.contains(g) && !more.contains(g) { more.push(g) } }
+        }
+        if more.len() == 0 { return .Some(text) }
+        std.sys.Fs.write(holder, std.bytes.of_str(with_entries(have, "grants", more))) ?? ()
+    }
+    .Some("the package's permissions couldn't be settled")
+}
+
+fn add_dep(p: Project, dir: str, mut saved: Vec<Saved>) needs { std.sys.Fs } {
+    let file = "$dir/package.blood"
+    let text = std.sys.Fs.read_text(file) ?? ""
+    if text.contains("name: \"blackbox\"") { return }
+    keep_copy(file, mut saved)
+    let dep = "Dep { name: \"blackbox\", source: .Git { url: \"${p.from}\", tag: \"${p.tag}\", path: \"blackbox\" }, caps: $CAPS }"
+    std.sys.Fs.write(file, std.bytes.of_str(with_entries(text, "deps", [dep]))) ?? ()
+}
+
+/// Adds `more` to the list called `key`, or adds the list.
+fn with_entries(text: str, key: str, more: [str]) -> str {
+    let m = masked(text)
+    let add = ""
+    for x in more { add.push("        $x\n") }
+    for i in 0..m.len() {
+        if is_word(m, i, key) {
+            let o = i
+            while o < m.len() && m[o] != '[' { o += 1 }
+            let z = closing(m, o)
+            let inside = text[o + 1..z].trim().clone()
+            let old = if inside.len() == 0 { "" } else if text[o + 1..z].contains("\n") { text[o + 1..z].trim_end().clone() } else { "\n        $inside" }
+            return "${text[0..o + 1]}$old\n$add    ${text[z..text.len()]}"
+        }
+    }
+    let end = m.len()
+    while end > 0 && m[end - 1] != '}' { end -= 1 }
+    if end == 0 { return text.clone() }
+    "${text[0..end - 1].trim_end()}\n    $key: [\n$add    ]\n${text[end - 1..text.len()]}"
+}
+
+fn app_name(p: Project, path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${package_of(p, path)}/package.blood") ?? ""
+    let at = text.find("name:") ?? text.len()
+    let a = at
+    while a < text.len() && text.byte(a) != '"' { a += 1 }
+    let b = a + 1
+    while b < text.len() && text.byte(b) != '"' { b += 1 }
+    if b < text.len() && b > a + 1 { text[a + 1..b].clone() } else { "app" }
+}
+
+/// How deep `gather` got, and what it found for one place.
+struct Found { records: Vec<str>, inner: Vec<u64>, services: Vec<u64> }
+
+fn make_plan(p: Project, sites: [u64], learned: Learned) -> Plan needs { std.sys.Fs } {
+    let plan = Plan { edits: [], records: [], warnings: [], sites: sites.to_vec() }
+    let tagged = Vec.new<u64>()
+    for i in sites {
+        let x = p.provides[i]
+        let src = p.sources[x.file]
+        let found = Found { records: [], inner: [], services: [] }
+        for k in 0..x.items.len() {
+            match role(p, x, x.items[k]) {
+                .App => { found.inner.push(k); gather(p, x, k, learned, mut found, mut plan.warnings, 0) },
+                .Generated { service } => { found.inner.push(k); expose(p, x, service, src.ns, "it answers the requests", learned, mut found, mut plan.warnings, 0) },
+                .OnTop => found.inner.push(k),
+                .Other => (),
+            }
+        }
+        for s in found.services { if !tagged.contains(s) { tagged.push(s) } }
+        for r in found.records { if !plan.records.contains(r) { plan.records.push(r.clone()) } }
+        site_edits(p, x, found, app_name(p, src.path), mut plan)
+    }
+    for t in tagged { plan.edits.push(derive_edit(p, p.decls[t], "blackbox.Record", "records every answer of `${p.decls[t].name}`")) }
+    for t in learned.json {
+        for word in ["struct", "enum"] {
+            if find_decl(p.decls, word, t, "") is .Some(i) { plan.edits.push(derive_edit(p, p.decls[i], "std.Json", "lets `${p.decls[i].name}` be written to the recording")) }
+        }
+    }
+    for n in learned.needs {
+        let (f, service) = n
+        if holder_named(p, f) is .Some(i) { need_edit(p, p.decls[i], service, mut plan) }
+    }
+    if plan.records.contains("blackbox.Rec.Files") && opens_database(p) is .Some(place) {
+        plan.warnings.push("This app reads a database such as SQLite ($place). The parts of it that a crashed request read are in the recording as they are, customer data included, so treat recordings as private.")
+    }
+    plan
+}
+
+/// Where the project first opens a database file.
+fn opens_database(p: Project) -> Option<str> {
+    for s in p.sources {
+        for i in 0..s.mask.len() {
+            if !wordy(s.mask[i]) || (i > 0 && wordy(s.mask[i - 1])) { continue }
+            let w: str = s.text[i..word_end(s.mask, i)].clone()
+            if w.contains("Database.open") { return .Some("${s.path}:${line_of(s, i)}") }
+        }
+    }
+    .None
+}
+
+/// Records what the layer at entry `k` asks for.
+fn gather(p: Project, x: Provide, k: u64, learned: Learned, mut found: Found, mut warnings: Vec<str>, depth: u64) {
+    let src = p.sources[x.file]
+    let .Some(i) = find_decl(p.decls, "layer", entry_name(src, x.items[k]), src.ns) else { return }
+    let d = p.decls[i]
+    for need in d.needs { want(p, x, need, d.ns, learned, mut found, mut warnings, depth) }
+}
+
+fn want(p: Project, x: Provide, need: str, ns: str, learned: Learned, mut found: Found, mut warnings: Vec<str>, depth: u64) {
+    let layer = match need {
+        "std.sys.Clock" => "blackbox.Rec.Clock", "std.sys.Random" => "blackbox.Rec.Random", "std.sys.Fs" => "blackbox.Rec.Files"
+        "http.Client" => "blackbox.Rec.Web", _ => ""
+    }
+    if layer.len() > 0 { if !found.records.contains(layer) { found.records.push(layer) }; return }
+    // Writing to the terminal and the app itself don't change what a request does.
+    if need == "std.sys.Stdio" || is_app(need) || need.starts_with("http.Ticker") { return }
+    if find_decl(p.decls, "service", need, ns) is .Some(s) {
+        let name = full_name(p.decls[s])
+        for b in learned.blocked { let (who, why) = b; if who == name { expose(p, x, need, ns, why, learned, mut found, mut warnings, depth); return } }
+        if !found.services.contains(s) { found.services.push(s) }
+        let rec = if p.decls[s].ns == p.sources[x.file].ns { "${p.decls[s].name}.Rec" } else { "$name.Rec" }
+        if !found.records.contains(rec) { found.records.push(rec) }
+        return
+    }
+    let w = if need.starts_with("std.") { "`$need` isn't recorded. A replay really uses it, so don't rely on requests that do." } else { "`$need` comes from another package and isn't recorded. A replay really calls it: if that is a database or a paid service, point the replay at a test one." }
+    if !warnings.contains(w) { warnings.push(w) }
+}
+
+/// A service that can't be recorded itself: records what the layer behind it asks for instead.
+fn expose(p: Project, x: Provide, service: str, ns: str, why: str, learned: Learned, mut found: Found, mut warnings: Vec<str>, depth: u64) {
+    if depth > 8 { return }
+    let .Some(s) = find_decl(p.decls, "service", service, ns) else { return }
+    let name = full_name(p.decls[s])
+    let src = p.sources[x.file]
+    for k in 0..x.items.len() {
+        let .Some(i) = find_decl(p.decls, "layer", entry_name(src, x.items[k]), src.ns) else { continue }
+        let d = p.decls[i]
+        let same = d.services.any({ v => match find_decl(p.decls, "service", v, d.ns) { .Some(q) => q == s, .None => false } })
+        if !same || found.inner.contains(k) { continue }
+        found.inner.push(k)
+        gather(p, x, k, learned, mut found, mut warnings, depth + 1)
+        let memory = if keeps_state(p, d) { " What `${d.name}` keeps in memory isn't recorded either: a replay starts with it fresh." } else { "" }
+        let w = "`${p.decls[s].name}` isn't recorded itself: $why. The box goes underneath it, so bugs inside `${d.name}` replay too.$memory"
+        if !warnings.contains(w) { warnings.push(w) }
+        return
+    }
+    let w = "`$name` isn't recorded: $why. A replay really calls it."
+    if !warnings.contains(w) { warnings.push(w) }
+}
+
+/// Whether a layer is given values or makes its own with `let`.
+fn keeps_state(p: Project, d: Decl) -> bool {
+    let src = p.sources[d.file]
+    let a = skip_blank(src.mask, word_end(src.mask, skip_blank(src.mask, d.at + 5)))
+    if a < src.mask.len() && src.mask[a] == '(' { return true }
+    let end = closing(src.mask, d.open)
+    let i = d.open + 1
+    while i < end {
+        if src.mask[i] == '{' || src.mask[i] == '(' { i = closing(src.mask, i) + 1; continue }
+        if is_word(src.mask, i, "let") { return true }
+        i += 1
+    }
+    false
+}
+
+/// Splits one `provide` into three: what was there, the recording file, then the recorded app.
+fn site_edits(p: Project, x: Provide, found: Found, app: str, mut plan: Plan) {
+    let src = p.sources[x.file]
+    let outer = Vec.new<str>()
+    let inner = Vec.new<str>()
+    for r in found.records { inner.push(r.clone()) }
+    for k in 0..x.items.len() {
+        let (a, b) = x.items[k]
+        if found.inner.contains(k) { inner.push(src.text[a..b].clone()) } else { outer.push(src.text[a..b].clone()) }
+    }
+    inner.push("blackbox.Requests")
+    let pad = indent_of(src, x.at)
+    let open = ""
+    if outer.len() > 0 { open.push("provide { ${join(outer)} } {\n$pad") }
+    open.push("provide { blackbox.File(\"$app.box\", blackbox.asked()) } {\n${pad}provide { ${join(inner)} } {\n$pad    blackbox.replay_if_asked()")
+    let next = skip_blank(src.mask, x.body + 1)
+    let same_line = true
+    for i in x.body + 1..next { if src.mask[i] == '\n' { same_line = false } }
+    if same_line { open.push("\n$pad    ") }
+    plan.edits.push(Edit { file: x.file, at: x.at, end: if same_line { next } else { x.body + 1 }, text: open, about: "wraps the app" })
+    plan.edits.push(Edit { file: x.file, at: x.body_end + 1, end: x.body_end + 1, text: if outer.len() > 0 { " } }" } else { " }" }, about: "" })
+}
+
+fn join(v: [str]) -> str {
+    let s = ""
+    for i in 0..v.len() { if i > 0 { s.push(", ") }; s.push(v[i]) }
+    s
+}
+
+/// Puts `@derive(what)` on `d`, or adds it to the `@derive` it has.
+fn derive_edit(p: Project, d: Decl, what: str, about: str) -> Edit {
+    let src = p.sources[d.file]
+    // Back over `pub`, `priv`, `shareable` and the like to the start of the line.
+    let line = d.at
+    while line > 0 && src.mask[line - 1] != '\n' { line -= 1 }
+    let up = line
+    while up > 0 {
+        let e = up - 1
+        let a = e
+        while a > 0 && src.mask[a - 1] != '\n' { a -= 1 }
+        let t = skip_blank(src.mask, a)
+        if t >= e { if src.text[a..e].trim().starts_with("//") { up = a; continue }; break }
+        if src.mask[t] != '@' { break }
+        if src.text[t..e].starts_with("@derive(") {
+            let z = closing(src.mask, t + 7)
+            return Edit { file: d.file, at: z, end: z, text: ", $what", about: about.clone() }
+        }
+        up = a
+    }
+    Edit { file: d.file, at: line, end: line, text: "${indent_of(src, line)}@derive($what)\n", about: about.clone() }
+}
+
+/// Adds `service` to what the function `d` asks for.
+fn need_edit(p: Project, d: Decl, service: str, mut plan: Plan) {
+    let about = "`${d.name}` passes on `$service`"
+    if d.needs_end > 0 {
+        let src = p.sources[d.file]
+        let z = d.needs_end
+        while z > 0 && blank(src.mask[z - 1]) { z -= 1 }
+        let sep = if plan.edits.any({ e => e.file == d.file && e.at == z }) { ", " } else if d.needs.len() == 0 { " " } else if src.mask[z - 1] == ',' { " " } else { ", " }
+        plan.edits.push(Edit { file: d.file, at: z, end: z, text: "$sep$service", about })
+        return
+    }
+    // No `needs` yet: it goes before `fails`, or before the body. Several services share one.
+    let src = p.sources[d.file]
+    let at = d.open
+    for i in d.at..d.open { if is_word(src.mask, i, "fails") { at = i; break } }
+    for e in mut plan.edits {
+        if e.file == d.file && e.at == at && e.text.starts_with("needs {") { e.text = "${e.text[0..e.text.len() - 3]}, $service } "; return }
+    }
+    plan.edits.push(Edit { file: d.file, at, end: at, text: "needs { $service } ", about })
+}
+
+fn write_plan(p: Project, plan: Plan, mut saved: Vec<Saved>) needs { std.sys.Fs } {
+    for f in 0..p.sources.len() {
+        let mine = Vec.new<Edit>()
+        for e in plan.edits { if e.file == f { mine.push(e.clone()) } }
+        let path = p.sources[f].path.clone()
+        // A file an earlier try changed goes back to the original when this one leaves it alone.
+        if mine.len() == 0 { if saved.any({ s => s.path == path }) { std.sys.Fs.write(path, std.bytes.of_str(p.sources[f].text)) ?? () }; continue }
+        keep_copy(path, mut saved)
+        std.sys.Fs.write(path, std.bytes.of_str(edited(p.sources[f].text, mine))) ?? ()
+    }
+    let ignore = "${p.root}/.gitignore"
+    if std.sys.Fs.exists(ignore) ?? false {
+        let text = std.sys.Fs.read_text(ignore) ?? ""
+        if !text.contains("*.box*") {
+            keep_copy(ignore, mut saved)
+            let gap = if text.len() == 0 || text.ends_with("\n") { "" } else { "\n" }
+            std.sys.Fs.write(ignore, std.bytes.of_str("$text$gap# Black box recordings can hold private data.\n*.box*\n")) ?? ()
+        }
+    }
+}
+
+fn edited(text: str, edits: [Edit]) -> str {
+    let order = Vec.new<Edit>()
+    for e in edits { order.push(e.clone()) }
+    order.sort_by({ a, b => a.at.cmp(b.at) })
+    let s = ""
+    let at: u64 = 0
+    for e in order {
+        s.push(text[at..e.at])
+        s.push(e.text)
+        at = e.end
+    }
+    s.push(text[at..text.len()])
+    s
+}
+
+/// The text between the first two backquotes after `from`.
+fn quoted(line: str, from: u64) -> str {
+    let a = from
+    while a < line.len() && line.byte(a) != '`' { a += 1 }
+    let b = a + 1
+    while b < line.len() && line.byte(b) != '`' { b += 1 }
+    if b < line.len() { line[a + 1..b].clone() } else { "" }
+}
+
+/// Learns from the compiler's errors. False when there is nothing more to try.
+fn learn(p: Project, text: str, plan: Plan, mut learned: Learned, mut saved: Vec<Saved>) -> bool needs { std.sys.Fs } {
+    let new = false
+    for line in text.split("\n") {
+        if allow(p, line, mut saved) { new = true }
+        let call = line.find("this call needs `") ?? line.len()
+        if call < line.len() && line.contains("the enclosing definition does not hold") {
+            let service = quoted(line, call)
+            let a = line.rfind(" (") ?? 0u64
+            // `... root (shop.work) at src/main.blood:36:97 (expr 14)`
+            let at = line.find(") at ") ?? 0u64
+            let b = at
+            while b > 0 && line.byte(b - 1) != '(' { b -= 1 }
+            let f = line[b..at].clone()
+            if a > 0 && service.len() > 0 && holder_named(p, f) is .Some(_) && !learned.needs.any({ n => n.0 == f && n.1 == service }) {
+                learned.needs.push((f, service))
+                new = true
+            }
+        }
+        // Both `no impl of std.Json for X` and `X has no Json impl` name the type to tag.
+        let t = if line.contains("no impl of `std.Json` for `") { quoted(line, line.find("for `") ?? 0u64) } else if line.contains("` has no `Json` impl") {
+            let e = line.find("` has no `Json` impl") ?? 0u64
+            let b = e
+            while b > 0 && line.byte(b - 1) != '`' { b -= 1 }
+            line[b..e].clone()
+        } else { "" }
+        if t.len() > 0 && type_named(p, t) is .Some(i) {
+            let name = full_name(p.decls[i])
+            if !learned.json.contains(name) { learned.json.push(name); new = true }
+        }
+    }
+    if new { return true }
+    // A service whose layer couldn't be written: leave it out and record what is under it.
+    for i in 0..p.decls.len() {
+        if p.decls[i].word != "service" { continue }
+        let name = full_name(p.decls[i])
+        if learned.blocked.any({ b => b.0 == name }) || !plan.edits.any({ e => e.file == p.decls[i].file && e.about.contains("`${p.decls[i].name}`") && e.text.contains("blackbox.Record") }) { continue }
+        if text.contains("Record_for_${p.decls[i].name}") || text.contains("($name.Rec)") || text.contains("on `$name`") || text.contains("$name.Rec") {
+            learned.blocked.push((name, reason(text)))
+            return true
+        }
+    }
+    false
+}
+
+/// The function or layer called `f`: the two things that can ask for services.
+fn holder_named(p: Project, f: str) -> Option<u64> {
+    if find_decl(p.decls, "fn", f, "") is .Some(i) { return .Some(i) }
+    find_decl(p.decls, "layer", f, "")
+}
+
+/// Another package that depends on this one must allow what the black box needs:
+/// `web/package.blood: dependency 'app' requires capabilities .Env, .Stdio, not granted in Dep ..`.
+fn allow(p: Project, line: str, mut saved: Vec<Saved>) -> bool needs { std.sys.Fs } {
+    let a = line.find("package.blood: dependency '") ?? line.len()
+    let b = line.find("' requires capabilities ") ?? line.len()
+    let c = line.find(", not granted in Dep") ?? line.len()
+    if c == line.len() || a >= b || b >= c { return false }
+    let start = a
+    while start > 0 && line.byte(start - 1) != ' ' { start -= 1 }
+    let file = "${p.root}/${line[start..a + 13]}"
+    let dep = "name: \"${line[a + 27..b]}\""
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let at = text.find(dep) ?? text.len()
+    if at == text.len() { return false }
+    let m = masked(text)
+    // The `caps: [` of this `Dep`, before its closing bracket.
+    let open = at
+    while open > 0 && m[open] != '{' { open -= 1 }
+    let end = closing(m, open)
+    for i in open..end {
+        if !is_word(m, i, "caps") { continue }
+        let o = i
+        while o < end && m[o] != '[' { o += 1 }
+        let z = closing(m, o)
+        let had = text[o + 1..z].trim().clone()
+        let sep = if had.len() == 0 { "" } else { ", " }
+        keep_copy(file, mut saved)
+        return (try std.sys.Fs.write(file, std.bytes.of_str("${text[0..o + 1]}$had$sep${line[b + 24..c]}${text[z..text.len()]}"))) is .Ok(_)
+    }
+    false
+}
+
+/// The struct or enum called `t`, which the compiler may shorten when only one has that name.
+fn type_named(p: Project, t: str) -> Option<u64> {
+    let near: Option<u64> = .None
+    let many = false
+    for i in 0..p.decls.len() {
+        let d = p.decls[i]
+        if d.word != "struct" && d.word != "enum" { continue }
+        if full_name(d) == t { return .Some(i) }
+        if d.name == t { if near is .Some(_) { many = true }; near = .Some(i) }
+    }
+    if many { .None } else { near }
+}
+
+/// The black box's own reason when it refused a service, or a general one.
+fn reason(text: str) -> str {
+    for line in text.split("\n") {
+        let at = line.find("blackbox.Record ") ?? line.len()
+        if at < line.len() && line.contains("rejected derive_attr") {
+            let end = line.find(" (Record_for") ?? line.len()
+            if end <= at + 16 { return "it can't be recorded" }
+            let why: str = line[at + 16..end].clone()
+            return "the tag ${why.clone()}"
+        }
+    }
+    "one of its types can't be written down"
+}
+
+fn report(p: Project, plan: Plan) needs { std.sys.Stdio } {
+    for f in 0..p.sources.len() {
+        let shown = false
+        let passed = Vec.new<str>()
+        let src = p.sources[f]
+        let mine = Vec.new<Edit>()
+        for e in plan.edits { if e.file == f && e.about.len() > 0 { mine.push(e.clone()) } }
+        mine.sort_by({ a, b => a.at.cmp(b.at) })
+        for e in mine {
+            if !shown { out("${src.path}\n"); shown = true }
+            if e.about.contains("` passes on `") {
+                let who = quoted(e.about, 0)
+                if !passed.contains(who) {
+                    passed.push(who.clone())
+                    let all = Vec.new<str>()
+                    for o in mine { if o.about.starts_with("`$who` passes on") { all.push(quoted(o.about, who.len() + 2)) } }
+                    out("  line ${line_of(src, e.at)}: `$who` passes on ${join(all)}\n")
+                }
+                continue
+            }
+            out("  line ${line_of(src, e.at)}: ${e.about}\n")
+            for l in e.text.trim().split("\n") { out("    + ${l.trim()}\n") }
+        }
+    }
+    out("\nRecorded: every request")
+    for r in plan.records { out(", ${friendly(r)}") }
+    out(".\n")
+    if plan.warnings.len() > 0 { out("\nPlease know:\n"); for w in plan.warnings { out("  - $w\n") } }
+}
+
+/// The project files that changed besides the code.
+fn report_setup(p: Project, saved: [Saved]) needs { std.sys.Stdio } {
+    out("\nAlso changed:\n")
+    for f in saved {
+        if p.sources.any({ s => s.path == f.path }) { continue }
+        let why = if f.path.ends_with(".gitignore") { "keeps recordings out of Git" } else if f.path.ends_with("package.lock") { "locks the blackbox package" }
+            else if f.path == "${p.root}/workspace.blood" { "permissions the package asks for" } else { "adds the blackbox package, or lets it through: check the `caps`" }
+        out("  ${f.path}: $why\n")
+    }
+}
+
+fn friendly(r: str) -> str {
+    match r {
+        "blackbox.Rec.Clock" => "the time", "blackbox.Rec.Random" => "random numbers", "blackbox.Rec.Files" => "files"
+        "blackbox.Rec.Web" => "calls to other servers", _ => "answers of ${r[0..r.len() - 4]}"
+    }
+}
+
+fn next_steps(p: Project, plan: Plan) needs { std.sys.Stdio, std.sys.Fs } {
+    let app = app_name(p, p.sources[p.provides[plan.sites[0]].file].path)
+    out("\nDone. Build and run your app as usual. After a crash, in the folder it ran in:\n  blackbox show\n  blackbox replay ./$app\n")
+}

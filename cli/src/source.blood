@@ -1,0 +1,241 @@
+/// Reads Blood source well enough to find layers, services and `provide` blocks.
+namespace blackbox_cli
+
+struct Source { path: str, text: str, mask: Vec<u8>, ns: str }
+
+/// `layer NAME(..): SERVICES needs { NEEDS }`, or `service NAME`, or `fn NAME`, `struct`, `enum`.
+struct Decl { file: u64, at: u64, word: str, name: str, ns: str, services: Vec<str>, needs: Vec<str>, needs_end: u64, open: u64 }
+
+/// One `provide { LIST } { BODY }`. `items` are the start and end of each entry of the list.
+struct Provide { file: u64, at: u64, list_end: u64, body: u64, body_end: u64, items: Vec<(u64, u64)> }
+
+/// The source with comments and text in quotes blanked out, so braces and words can be trusted.
+fn masked(s: str) -> Vec<u8> {
+    let m = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < m.len() {
+        let c = m[i]
+        if c == '/' && i + 1 < m.len() && m[i + 1] == '/' {
+            while i < m.len() && m[i] != '\n' { m[i] = ' '; i += 1 }
+        } else if c == '"' {
+            i = blank_text(mut m, i)
+        } else if c == '\'' {
+            // 'x', '\n' and '\''
+            let end = if i + 1 < m.len() && m[i + 1] == '\\' { i + 3 } else { i + 2 }
+            while end < m.len() && end < i + 12 && m[end] != '\'' { end += 1 }
+            if end < m.len() && m[end] == '\'' { for k in i..end + 1 { m[k] = ' ' }; i = end + 1 } else { i += 1 }
+        } else { i += 1 }
+    }
+    m
+}
+
+/// Blanks the quoted text at `at`, `${..}` parts included, and answers where it ends.
+fn blank_text(mut m: Vec<u8>, at: u64) -> u64 {
+    let i = at + 1
+    m[at] = ' '
+    while i < m.len() {
+        let c = m[i]
+        if c == '\\' { m[i] = ' '; if i + 1 < m.len() { m[i + 1] = ' ' }; i += 2; continue }
+        if c == '"' { m[i] = ' '; return i + 1 }
+        if c == '$' && i + 1 < m.len() && m[i + 1] == '{' {
+            let depth: u64 = 0
+            i += 1
+            while i < m.len() {
+                if m[i] == '"' { i = blank_text(mut m, i); continue }
+                let d = m[i]
+                m[i] = ' '
+                i += 1
+                if d == '{' { depth += 1 }
+                if d == '}' { depth -= 1; if depth == 0 { break } }
+            }
+            continue
+        }
+        if c != '\n' { m[i] = ' ' }
+        i += 1
+    }
+    i
+}
+
+fn wordy(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '#' }
+fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+fn skip_blank(m: [u8], at: u64) -> u64 {
+    let i = at
+    while i < m.len() && blank(m[i]) { i += 1 }
+    i
+}
+
+fn word_end(m: [u8], at: u64) -> u64 {
+    let i = at
+    while i < m.len() && wordy(m[i]) { i += 1 }
+    i
+}
+
+/// Whether the whole word `w` is at `at`.
+fn is_word(m: [u8], at: u64, w: str) -> bool {
+    if at + w.len() > m.len() || (at > 0 && wordy(m[at - 1])) { return false }
+    for k in 0..w.len() { if m[at + k] != w.byte(k) { return false } }
+    at + w.len() == m.len() || !wordy(m[at + w.len()])
+}
+
+/// The bracket that closes the one at `at`, or the end of the file.
+fn closing(m: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..m.len() {
+        let c = m[i]
+        if c == '{' || c == '(' || c == '[' { depth += 1 }
+        if c == '}' || c == ')' || c == ']' { depth -= 1; if depth == 0 { return i } }
+    }
+    m.len()
+}
+
+/// The words between `from` and `to` that aren't inside round brackets.
+fn words(src: Source, from: u64, to: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = from
+    while i < to {
+        if src.mask[i] == '(' { i = closing(src.mask, i) + 1; continue }
+        if wordy(src.mask[i]) { let e = word_end(src.mask, i); out.push(src.text[i..e].clone()); i = e } else { i += 1 }
+    }
+    out
+}
+
+fn read_source(path: str, text: str) -> Source {
+    let mask = masked(text)
+    let ns = ""
+    for i in 0..mask.len() {
+        if is_word(mask, i, "namespace") {
+            let a = skip_blank(mask, i + 9)
+            ns = text[a..word_end(mask, a)].clone()
+            break
+        }
+    }
+    Source { path: path.clone(), text: text.clone(), mask, ns }
+}
+
+/// Every top-level declaration in `src`.
+fn declarations(src: Source, file: u64) -> Vec<Decl> {
+    let out = Vec.new<Decl>()
+    let m = src.mask.view_of()
+    let i: u64 = 0
+    while i < m.len() {
+        let c = m[i]
+        if c == '{' || c == '(' || c == '[' { i = closing(m, i) + 1; continue }
+        if !wordy(c) { i += 1; continue }
+        let e = word_end(m, i)
+        let w = src.text[i..e].clone()
+        if !(w == "layer" || w == "service" || w == "fn" || w == "struct" || w == "enum") { i = e; continue }
+        let a = skip_blank(m, e)
+        let b = word_end(m, a)
+        let d = Decl { file, at: i, word: w.clone(), name: src.text[a..b].clone(), ns: src.ns.clone(), services: [], needs: [], needs_end: 0, open: 0 }
+        let k = b
+        let colon = false
+        while k < m.len() && m[k] != '{' && m[k] != '=' {
+            if m[k] == '(' || m[k] == '<' && w != "fn" { k = if m[k] == '(' { closing(m, k) + 1 } else { k + 1 }; continue }
+            if m[k] == ':' { colon = true }
+            if is_word(m, k, "needs") || is_word(m, k, "fails") {
+                let needs = m[k] == 'n'
+                let o = skip_blank(m, k + 5)
+                if o < m.len() && m[o] == '{' {
+                    let z = closing(m, o)
+                    if needs { d.needs = words(src, o + 1, z); d.needs_end = z }
+                    k = z + 1
+                    continue
+                }
+            }
+            if colon && w == "layer" && wordy(m[k]) { let z = word_end(m, k); d.services.push(src.text[k..z].clone()); k = z; continue }
+            k += 1
+        }
+        d.open = k
+        out.push(d)
+        i = if k < m.len() && m[k] == '{' { closing(m, k) + 1 } else { k + 1 }
+    }
+    out
+}
+
+/// Every `provide` in `src` that isn't in a test.
+fn provides(src: Source, file: u64) -> Vec<Provide> {
+    let out = Vec.new<Provide>()
+    let m = src.mask.view_of()
+    let i: u64 = 0
+    let top = true
+    while i < m.len() {
+        if m[i] == '\n' { top = true; i += 1; continue }
+        if top && is_word(m, i, "test") {
+            // A test's name is blanked out, so its body is the next bracket.
+            while i < m.len() && m[i] != '{' { i += 1 }
+            i = closing(m, i) + 1
+            continue
+        }
+        top = false
+        if is_word(m, i, "provide") {
+            let o = skip_blank(m, i + 7)
+            if o < m.len() && m[o] == '{' {
+                let z = closing(m, o)
+                let b = skip_blank(m, z + 1)
+                if b < m.len() && m[b] == '{' { out.push(Provide { file, at: i, list_end: z, body: b, body_end: closing(m, b), items: entries(m, o + 1, z) }) }
+            }
+            i += 7
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// The entries between `from` and `to`, which commas or line ends separate.
+fn entries(m: [u8], from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out = Vec.new<(u64, u64)>()
+    let start = from
+    let i = from
+    while i <= to {
+        if i < to && (m[i] == '(' || m[i] == '{' || m[i] == '[') { i = closing(m, i) + 1; continue }
+        if i == to || m[i] == ',' || m[i] == '\n' {
+            let a = skip_blank(m, start)
+            let b = i
+            while b > a && blank(m[b - 1]) { b -= 1 }
+            if b > a { out.push((a, b)) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// The layer an entry names: `Shop(false)` is `Shop`, `Stock = Memory` is `Memory`.
+fn entry_name(src: Source, e: (u64, u64)) -> str {
+    let (a, b) = e
+    let i = a
+    for k in a..b { if src.mask[k] == '(' { break }; if src.mask[k] == '=' { i = k + 1 } }
+    i = skip_blank(src.mask, i)
+    src.text[i..word_end(src.mask, i)].clone()
+}
+
+fn line_of(src: Source, at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..at { if src.mask[i] == '\n' { n += 1 } }
+    n
+}
+
+fn indent_of(src: Source, at: u64) -> str {
+    let a = at
+    while a > 0 && src.mask[a - 1] != '\n' { a -= 1 }
+    let b = a
+    while b < src.mask.len() && (src.mask[b] == ' ' || src.mask[b] == '\t') { b += 1 }
+    src.text[a..b].clone()
+}
+
+fn full_name(d: Decl) -> str { if d.ns.len() == 0 { d.name.clone() } else { "${d.ns}.${d.name}" } }
+
+/// The declaration `name` means inside namespace `ns`, if it is in this project.
+fn find_decl(all: [Decl], word: str, name: str, ns: str) -> Option<u64> {
+    let scope = ns.clone()
+    while true {
+        let want = if scope.len() == 0 { name.clone() } else { "$scope.$name" }
+        for i in 0..all.len() { if all[i].word == word && full_name(all[i]) == want { return .Some(i) } }
+        if scope.len() == 0 { break }
+        let dot = scope.rfind(".") ?? 0u64
+        scope = scope[0..dot].clone()
+    }
+    .None
+}

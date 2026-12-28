@@ -1,0 +1,138 @@
+/// Hides secrets before they are recorded. Each hidden character is replaced by one other character,
+/// so sizes and JSON stay valid.
+namespace blackbox
+
+/// What to hide. `words` are looked for inside names, ignoring case, `-` and `_`.
+pub struct Hide { pub words: Vec<str> = [], pub off: bool = false }
+
+pub fn Hide.default() -> Hide { Hide {} }
+
+/// Also hides values whose name contains one of `words`, such as `email`.
+pub fn Hide.also(move words: Vec<str>) -> Hide { Hide { words } }
+
+/// Records everything as it is, secrets included.
+pub fn Hide.nothing() -> Hide { Hide { off: true } }
+
+const SECRET_WORDS: [str; 18] = [
+    "password", "passwd", "passphrase", "pwd", "secret", "token", "authorization", "cookie", "apikey",
+    "accesskey", "privatekey", "credential", "session", "cardnumber", "creditcard", "signature", "iban", "bearer",
+]
+/// Short words that must be the whole name: `pin` must not match `shipping`.
+const SECRET_NAMES: [str; 8] = ["pin", "cvv", "cvc", "ssn", "otp", "card", "auth", "pass"]
+
+priv fn is_name(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+}
+
+priv fn holds(name: [u8], word: str) -> bool {
+    let n = word.len()
+    if n == 0 || n > name.len() { return false }
+    for i in 0..name.len() - n + 1 {
+        let same = for k in 0..n { if name[i + k] != word.byte(k) { break false } } else { true }
+        if same { return true }
+    }
+    false
+}
+
+/// Whether `name` (`X-Api-Key`, `card_number`) names a secret. Only its last 48 characters count.
+pub fn is_secret(name: [u8], h: Hide) -> bool {
+    let buf: [u8; 48] = [0u8; 48]
+    let n: u64 = 0
+    let from = if name.len() > 48 { name.len() - 48 } else { 0u64 }
+    for i in from..name.len() {
+        let c = name[i]
+        if c == '_' || c == '-' { continue }
+        buf[n] = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        n += 1
+    }
+    let key = buf[0..n]
+    for w in SECRET_WORDS { if holds(key, w) { return true } }
+    for w in SECRET_NAMES { if n >= w.len() && holds(buf[n - w.len()..n], w) && (n == w.len() || buf[n - w.len() - 1] == '.') { return true } }
+    for w in h.words { if holds(key, w) { return true } }
+    false
+}
+
+priv fn cover(c: u8) -> u8 { if c >= '0' && c <= '9' { '1' } else { '*' } }
+
+/// The end of the JSON string whose opening quote is at `at`: the index of its closing quote.
+priv fn string_end(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2u64 } else { 1u64 } }
+    if i > b.len() { b.len() } else { i }
+}
+
+/// Covers a JSON object or list: every value in it, but not the names.
+priv fn cover_group(mut b: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if c == '{' || c == '[' { depth += 1 }
+        if c == '}' || c == ']' { depth -= 1; if depth == 0 { return i + 1 } }
+        if c == '"' {
+            let end = string_end(b, i)
+            let next = end + 1
+            while next < b.len() && b[next] == ' ' { next += 1 }
+            if !(next < b.len() && b[next] == ':') { for k in i + 1..end { b[k] = '*' } }
+            i = end
+        } else if c >= '0' && c <= '9' { b[i] = '1' }
+        i += 1
+    }
+    i
+}
+
+priv fn word_at(b: [u8], at: u64, w: str) -> bool {
+    if at + w.len() > b.len() { return false }
+    for k in 0..w.len() { if b[at + k] != w.byte(k) { return false } } else { true }
+}
+
+/// Covers the value after a separator and answers where to go on.
+priv fn cover_value(mut b: [u8], from: u64, line: bool) -> u64 {
+    let i = from
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    if i >= b.len() { return i }
+    if b[i] == '"' {
+        let end = string_end(b, i)
+        for k in i + 1..end { b[k] = '*' }
+        return end + 1
+    }
+    if b[i] == '{' || b[i] == '[' { return cover_group(mut b, i) }
+    if word_at(b, i, "true") || word_at(b, i, "false") || word_at(b, i, "null") { return i }
+    if line {
+        // `Authorization: Bearer abc` keeps the word `Bearer`, which programs check for.
+        if word_at(b, i, "Bearer ") { i += 7 } else if word_at(b, i, "Basic ") { i += 6 }
+    }
+    while i < b.len() {
+        let c = b[i]
+        if c == '\n' || c == '\r' { break }
+        if !line && (c == '&' || c == ';' || c == ' ' || c == ',' || c == '"' || c == '}' || c == ']') { break }
+        if c != ' ' { b[i] = cover(c) }
+        i += 1
+    }
+    i
+}
+
+/// Covers the secrets in `b` in place and answers how many it found. Understands JSON, headers, web
+/// forms, web addresses and settings files (`API_KEY=...`).
+pub fn hide_secrets(mut b: [u8], h: Hide) -> u64 {
+    if h.off { return 0 }
+    let found: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c != ':' && c != '=' { i += 1; continue }
+        let end = i
+        while end > 0 && b[end - 1] == ' ' { end -= 1 }
+        let quoted = end > 0 && b[end - 1] == '"'
+        if quoted { end -= 1 }
+        let start = end
+        while start > 0 && is_name(b[start - 1]) { start -= 1 }
+        if start < end && is_secret(b[start..end], h) {
+            found += 1
+            i = cover_value(mut b, i + 1, c == ':' && !quoted)
+        } else {
+            i += 1
+        }
+    }
+    found
+}

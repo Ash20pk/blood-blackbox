@@ -1,0 +1,453 @@
+/// The recording layers. While a crash is replayed, the same layers answer from the recording and
+/// never touch the real clock, files or network.
+namespace blackbox
+
+pub layer Rec.Clock: std.sys.Clock needs { std.sys.Clock, Box } {
+    fn now() -> u64 {
+        if Box.replaying() { return std.bytes.load_u64_le(Box.take(K_CLOCK), 0) }
+        let v = std.sys.Clock.now()
+        Box.put(K_CLOCK, u64_bytes(v))
+        v
+    }
+    fn wall() -> std.time.Timestamp {
+        if Box.replaying() { return std.time.Timestamp { ns: std.bytes.load_u64_le(Box.take(K_CLOCK), 0).cast_signed() } }
+        let v = std.sys.Clock.wall()
+        Box.put(K_CLOCK, u64_bytes(v.ns.cast_unsigned()))
+        v
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return std.bytes.load_u64_le(Box.take(K_CLOCK), 0).cast_signed()
+        }
+        let v = try { std.sys.Clock.zone_offset(t)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_CLOCK, u64_bytes(v.cast_unsigned()))
+        v
+    }
+    fn sleep(d: std.time.Duration) { if !Box.replaying() { std.sys.Clock.sleep(d) } }
+}
+
+pub layer Rec.Random: std.sys.Random needs { std.sys.Random, Box } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if Box.replaying() { return Box.take(K_RANDOM) }
+        let v = try { std.sys.Random.bytes(n)? } catch { e => { not_recorded("random numbers that failed"); fail e } }
+        Box.put(K_RANDOM, v)
+        v
+    }
+}
+
+/// Records every file call: whole files, open files, folder lists and file details, failures
+/// included. In a replay nothing on the disk is read or changed. Files mapped into memory can't be
+/// recorded; they mark the request, so a replay says so instead of guessing.
+pub layer Rec.Files: std.sys.Fs needs { std.sys.Fs, Box } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return Box.take(K_FILE)
+        }
+        let v = try { std.sys.Fs.read(path)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_FILE, v)
+        v
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return std.text.from_utf8_slice(Box.take(K_FILE))?
+        }
+        let v = try { std.sys.Fs.read(path)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_FILE, v)
+        std.text.from_utf8_slice(v)?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return Box.take(K_YES_NO)[0] == 1
+        }
+        let v = try { std.sys.Fs.exists(path)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_YES_NO, [if v { 1u8 } else { 0u8 }])
+        v
+    }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return Box.take(K_YES_NO)[0] == 1
+        }
+        let v = try { std.sys.Fs.exists_os(path)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_YES_NO, [if v { 1u8 } else { 0u8 }])
+        v
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return std.text.from_utf8_lossy(Box.take(K_FILE))
+        }
+        let v = try { std.sys.Fs.read_link(path)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_FILE, std.bytes.of_str(v))
+        v
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return std.text.from_utf8_lossy(Box.take(K_FILE))
+        }
+        let v = try { std.sys.Fs.resolve(path)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_FILE, std.bytes.of_str(v))
+        v
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return played_details(Box.take(K_DETAILS))
+        }
+        let v = try { std.sys.Fs.stat(path)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_DETAILS, details(v))
+        v
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return played_details(Box.take(K_DETAILS))
+        }
+        let v = try { std.sys.Fs.stat_os(path)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_DETAILS, details(v))
+        v
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return played_details(Box.take(K_DETAILS))
+        }
+        let v = try { std.sys.Fs.stat_follow_os(path)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_DETAILS, details(v))
+        v
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return played_details(Box.take(K_DETAILS))
+        }
+        let v = try { std.sys.Fs.stat_fd(fd)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_DETAILS, details(v))
+        v
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return played_folder(Box.take(K_FOLDER))
+        }
+        let v = try { std.sys.Fs.list(dir)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_FOLDER, folder(v))
+        v
+    }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return std.os.DirListing { entries: played_folder(Box.take(K_FOLDER)), invalid: [] }
+        }
+        let v = try { std.sys.Fs.list_lossless(dir)? } catch { e => { note_failure(e); fail e } }
+        if v.invalid.len() > 0 { not_recorded("a folder with file names that aren't text") }
+        Box.put(K_FOLDER, folder(v.entries))
+        v
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            let _ = Box.take(K_DONE)
+            // A file to hold on to: every read and write of it comes from the recording.
+            return std.sys.Fs.open("/dev/null", .Read)?
+        }
+        let v: std.os.Fd = try { std.sys.Fs.open(path, how)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_DONE, [])
+        move v
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            let _ = Box.take(K_DONE)
+            // A file to hold on to: every read and write of it comes from the recording.
+            return std.sys.Fs.open("/dev/null", .Read)?
+        }
+        let v: std.os.Fd = try { std.sys.Fs.open_mode_os(path, how, mode)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_DONE, [])
+        move v
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            let part = Box.take(K_FILE)
+            into.push_bytes(part)
+            return
+        }
+        let before = into.len()
+        let v = try { std.sys.Fs.read_into(path, mut into)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_FILE, into.view_of()[before..into.len()])
+        let _ = v
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            let part = Box.take(K_FILE)
+            into.push_bytes(part)
+            return
+        }
+        let before = into.len()
+        let v = try { std.sys.Fs.read_into_os(path, mut into)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_FILE, into.view_of()[before..into.len()])
+        let _ = v
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            let part = Box.take(K_FILE)
+            into.push_bytes(part)
+            return part.len()
+        }
+        let before = into.len()
+        let v = try { std.sys.Fs.read_some(fd, mut into)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_FILE, into.view_of()[before..into.len()])
+        v
+    }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            let part = Box.take(K_FILE)
+            into.push_bytes(part)
+            return part.len()
+        }
+        let before = into.len()
+        let v = try { std.sys.Fs.read_some_max(fd, mut into, max_bytes)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_FILE, into.view_of()[before..into.len()])
+        v
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            let part = Box.take(K_FILE)
+            into.push_bytes(part)
+            return part.len()
+        }
+        let before = into.len()
+        let v = try { std.sys.Fs.read_at(fd, at, len, mut into)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_FILE, into.view_of()[before..into.len()])
+        v
+    }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return std.bytes.load_u64_le(Box.take(K_NUMBER), 0)
+        }
+        let v = try { std.sys.Fs.size(fd)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_NUMBER, u64_bytes(v))
+        v
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return std.bytes.load_u64_le(Box.take(K_NUMBER), 0)
+        }
+        let v = try { std.sys.Fs.write_at(fd, at, bytes)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_NUMBER, u64_bytes(v))
+        v
+    }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        if Box.replaying() {
+            if Box.peek() == K_FAILED { fail played_failure() }
+            return std.bytes.load_u64_le(Box.take(K_NUMBER), 0)
+        }
+        let v = try { std.sys.Fs.copy_file_with(from, to, opts)? } catch { e => { note_failure(e); fail e } }
+        Box.put(K_NUMBER, u64_bytes(v))
+        v
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.write(path, bytes))?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.write_all(fd, bytes))?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.sync(fd, how))?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.lock(fd, how))?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.truncate(fd, len))?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.remove(path))?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.remove_tree(path))?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.rename(from, to))?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.make_dir_all(path))?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.create_dir_mode(path, mode))?
+    }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.write_os(path, bytes))?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.remove_os(path))?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.rename_os(from, to))?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.link_os(from, to))?
+    }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.symlink(target, link))?
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.create_dir_mode_os(path, mode))?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.sync_dir_os(dir))?
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.exchange(from, to))?
+    }
+    fn set_times(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.set_times(path, atime, mtime))?
+    }
+    fn set_times_nofollow(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.set_times_nofollow(path, atime, mtime))?
+    }
+    fn set_times_fd(fd: std.os.Fd, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        if Box.replaying() { played_done()?; return }
+        noted_done(try std.sys.Fs.set_times_fd(fd, atime, mtime))?
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { not_recorded("files mapped into memory"); std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { not_recorded("files mapped into memory"); std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { not_recorded("files mapped into memory"); std.sys.Fs.mmap_shm_ro_fd(fd)? }
+    fn temp_seed(leaf: str) -> (i32, u64) {
+        if Box.replaying() {
+            let b = Box.take(K_NUMBER)
+            return (std.bytes.load_u64_le(b, 0).to_i32(), std.bytes.load_u64_le(b, 8))
+        }
+        let (a, b) = std.sys.Fs.temp_seed(leaf)
+        let w = Vec.new<u8>()
+        w.push_bytes(u64_bytes(a.to_u64()))
+        w.push_bytes(u64_bytes(b))
+        Box.put(K_NUMBER, w)
+        (a, b)
+    }
+    ..
+}
+
+fn details(v: std.sys.Stat) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    for w in [kind_code(v.kind).to_u64(), v.len, v.modified.ns.cast_unsigned(), v.inode, v.inode_hi, v.mode.to_u64(), v.dev, v.changed.ns.cast_unsigned(), v.nlink] { b.push_bytes(u64_bytes(w)) }
+    b
+}
+
+fn played_details(b: [u8]) -> std.sys.Stat {
+    let w: [u64; 9] = [0u64; 9]
+    for i in 0..9 { if i * 8 + 8 <= b.len() { w[i] = std.bytes.load_u64_le(b, i * 8) } }
+    std.sys.Stat {
+        kind: kind_of(w[0].to_u8()), len: w[1], modified: std.time.Timestamp { ns: w[2].cast_signed() }, inode: w[3], inode_hi: w[4]
+        mode: w[5].to_u16(), dev: w[6], changed: std.time.Timestamp { ns: w[7].cast_signed() }, nlink: w[8]
+    }
+}
+
+fn folder(v: [std.sys.DirEntry]) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    for e in v {
+        b.push(kind_code(e.kind) | if e.hidden { 128u8 } else { 0u8 })
+        b.push_bytes(u64_bytes(e.name.len()))
+        b.push_bytes(std.bytes.of_str(e.name))
+    }
+    b
+}
+
+fn played_folder(b: [u8]) -> Vec<std.sys.DirEntry> {
+    let out = Vec.new<std.sys.DirEntry>()
+    let i: u64 = 0
+    while i + 9 <= b.len() {
+        let n = std.bytes.load_u64_le(b, i + 1)
+        out.push(std.sys.DirEntry { name: std.text.from_utf8_lossy(b[i + 9..i + 9 + n]), kind: kind_of(b[i] & 127), hidden: b[i] >= 128 })
+        i += 9 + n
+    }
+    out
+}
+
+fn kind_code(k: std.sys.FileKind) -> u8 { match k { .File => 0, .Dir => 1, .Symlink => 2, .Other => 3 } }
+fn kind_of(c: u8) -> std.sys.FileKind { match c { 0 => .File, 1 => .Dir, 2 => .Symlink, _ => .Other } }
+
+/// Records each request to your app. Put it last in the list, after the app.
+pub layer Requests: http.App needs { http.App, Box } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        Box.begin(req.rx.view_of())
+        let res = http.App.handle(mut req)
+        Box.end()
+        res
+    }
+}
+
+/// Marks the current request as using something that can't be replayed.
+pub fn not_recorded(what: str) needs { Box } {
+    if Box.replaying() { let _ = Box.take(K_UNSUPPORTED) }
+    Box.put(K_UNSUPPORTED, std.bytes.of_str(what))
+}
+
+priv fn noted_done(r: Result<(), std.sys.IoError>) needs { Box } fails { std.sys.IoError } {
+    match r {
+        .Ok(_) => Box.put(K_DONE, []),
+        .Err(e) => { note_failure(e); fail e.clone() },
+    }
+}
+
+priv fn played_done() needs { Box } fails { std.sys.IoError } {
+    if Box.peek() == K_FAILED { fail played_failure() }
+    let _ = Box.take(K_DONE)
+}
+
+priv fn note_failure(e: std.sys.IoError) needs { Box } {
+    let (tag, code) = match e.kind {
+        .NotFound => (0u8, 0i32), .Denied => (1u8, 0i32), .Exists => (2u8, 0i32), .NotDir => (3u8, 0i32), .IsDir => (4u8, 0i32)
+        .Invalid => (5u8, 0i32), .Other { code } => (6u8, code), .NotEmpty => (7u8, 0i32), .TimedOut => (8u8, 0i32)
+        .BrokenPipe => (9u8, 0i32), .UnexpectedEof => (10u8, 0i32), .WouldBlock => (11u8, 0i32), .NotPermitted => (12u8, 0i32)
+    }
+    let b = Vec.with_capacity<u8>(9 + e.path.len())
+    b.push(tag)
+    b.push_bytes(u64_bytes(code.to_i64().cast_unsigned()))
+    b.push_bytes(std.bytes.of_str(e.path))
+    Box.put(K_FAILED, b)
+}
+
+priv fn played_failure() -> std.sys.IoError needs { Box } {
+    let b = Box.take(K_FAILED)
+    let code = std.bytes.load_u64_le(b, 1).cast_signed().to_i32()
+    let path = std.text.from_utf8_lossy(b[9..b.len()])
+    let kind: std.sys.IoKind = match b[0] {
+        0 => .NotFound, 1 => .Denied, 2 => .Exists, 3 => .NotDir, 4 => .IsDir, 5 => .Invalid, 7 => .NotEmpty, 8 => .TimedOut
+        9 => .BrokenPipe, 10 => .UnexpectedEof, 11 => .WouldBlock, 12 => .NotPermitted, _ => .Other { code }
+    }
+    std.sys.io(kind, path)
+}

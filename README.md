@@ -1,0 +1,114 @@
+# blackbox
+
+A flight recorder for Blood web servers.
+
+It writes down everything a request gets from outside: the time, random numbers, files, replies from other servers, answers from your own data. If the server crashes, you run that exact request again on your own machine, as often as you like, with nothing else running.
+
+```
+$ blackbox replay ./shop shop.box
+CRASHED AGAIN  GET /buy/5 HTTP/1.0  (shop.box)
+blood trap: integer_overflow in shop:shop.buy at example/src/shop.blood:65
+```
+
+Fix the bug, build, replay the same file. It says `PASSED` when the request gets through.
+
+`blackbox show` prints what the request saw, which is often enough to find the bug:
+
+```
+  1. an answer from your own data: Stock.left:2
+  ...
+  5. an answer from your own data: Stock.take:0
+  then it stopped
+```
+
+Two left when it looked, none when it took one. Someone else got there first.
+
+## Install the command
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.24.
+
+```
+git clone https://github.com/Ash20pk/blood-blackbox
+cd blood-blackbox
+mkdir -p bin && blood build blackbox_cli.main --release -o bin/blackbox
+```
+
+Put `bin/blackbox` somewhere on your PATH.
+
+## Add it to your app
+
+```
+cd my-app
+blackbox add
+```
+
+It finds where your app is served, wraps it, tags the services that hold your data, and asks the compiler whether the app still builds. If it doesn't, every file goes back to how it was. It prints each line it changed and anything it couldn't record. `blackbox add --dry-run` shows all that and changes nothing.
+
+It works with apps started by `http.serve`, `serve_with`, `serve_on` and `serve_on_signals`. Apps built on `http.Exchange` or `http.Handler` aren't supported yet, and it says so.
+
+### By hand
+
+This is what it writes:
+
+```
+provide { std.sys.Host, Stock.Memory(shelf) } {
+    provide { blackbox.File("shop.box", blackbox.asked()) } {
+        provide { blackbox.Rec.Clock, blackbox.Rec.Files, Stock.Rec, Shop, blackbox.Requests } {
+            blackbox.replay_if_asked()
+            http.serve(8080)?
+        }
+    }
+}
+```
+
+- `blackbox.Rec.Clock`, `.Random`, `.Files` and `.Web` record the time, random numbers, files and calls to other servers. List the ones your app asks for.
+- `Stock.Rec` comes from `@derive(blackbox.Record)` above `service Stock`. Its types need `@derive(std.Json)`.
+- The app goes after those, and `blackbox.Requests` goes last.
+- With several workers, call `blackbox.asked()` once outside `parallel_for` and pass it in. Each worker gets its own file: `shop.box`, `shop.box.2` and so on. `example/` does this.
+
+If the last run was interrupted, its recording is copied to `shop.box.crash-TIME` at the next start. The newest 20 are kept for each worker.
+
+## Secrets
+
+Passwords, tokens, cookies, card numbers and similar values are covered before anything is written, so they never reach the file. It goes by the name next to the value (`password`, `X-Api-Key`, `card_number`) in JSON, headers, web forms, addresses and settings files. Each character becomes `*` or `1`, so lengths stay the same.
+
+It can't recognise a secret with no name beside it, or one with an ordinary name. Names, emails and addresses of people are recorded unless you add them: `blackbox.FileWith("shop.box", blackbox.asked(), blackbox.ROOM, blackbox.Hide.also(["email", "name"]))`. Random bytes are recorded as they are, and they may include tokens your app makes. So are the parts of a database file, such as SQLite, that a request reads. Treat recordings as private.
+
+A replay sees the covered values. Code that checks a password can take another path, and the replay tells you how many values were hidden.
+
+## Try the example
+
+```
+blood build shop.main --release -o shop
+bin/blackbox show example/crash.box
+bin/blackbox replay ./shop example/crash.box
+SHOP_FIXED=1 bin/blackbox replay ./shop example/crash.box
+```
+
+## Cost
+
+About 1 to 3 µs of CPU per request. Apple silicon Mac, Blood 0.0.24, 4 workers, 32 connections, median of 6 runs (`example/cost.py`):
+
+| Request | CPU without | CPU with |
+|---|---|---|
+| Buy (reads a 3.4 KB file, 5 recorded answers) | 40.6 µs | 44.0 µs |
+| Refill (1 recorded answer) | 12.1 µs | 13.1 µs |
+| Payment turned away at login | 11.9 µs | 14.1 µs |
+
+Single runs vary by a few µs. The file is 1 MB for each worker and doesn't grow.
+
+## Limits
+
+- One request at a time per worker, which is how `http.serve_on` works. Work a request does in parallel is flagged, not recorded.
+- Files mapped into memory are flagged, not recorded. A replay stops and says so.
+- Services from other packages (a Postgres client, say), raw sockets, environment settings and programs your app starts aren't recorded, and a replay really uses them. `blackbox add` lists the ones it finds. Point replays at a test database.
+- A replay runs your start-up code for real before the recorded request, so the port must be free.
+- What a layer keeps in its own memory isn't recorded unless it sits behind a tagged service. A replay starts with it fresh.
+- A crash inside a tagged service's own code doesn't replay, because the replay swaps that service for its recorded answers.
+- A request that fills its 1 MB stops being recorded, and is flagged. Raise the size with `blackbox.FileWith`.
+- It survives the program dying, `kill -9` included. It isn't built for power loss.
+- Only tested on macOS so far.
+
+## License
+
+MIT
