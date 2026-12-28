@@ -62,3 +62,22 @@ test "names routes the same for every number" {
     assert route_name(b"POST /a/../../etc HTTP/1.1") == "POST-a-etc"
     assert route_name(b"") == ""
 }
+
+test "secrets typed into a statement are covered" {
+    let a = std.bytes.of_str("insert into users (name, password) values ('ann', 'hunter2')")
+    assert hide_sql(mut a, Hide {}) == 2
+    assert std.text.from_utf8_lossy(a) == "insert into users (name, password) values ('***', '******1')"
+    let b = std.bytes.of_str("select id from shipping where state = 'paid'")
+    assert hide_sql(mut b, Hide {}) == 0
+}
+
+test "database answers survive the trip, and junk doesn't crash it" {
+    let a = DbAnswer { sql: "select 1", changes: -1, is_rows: true, columns: ["id", "name"], rows: [[DbCell { tag: C_INT, data: u64_bytes(7).to_vec() }, DbCell { tag: C_TEXT, data: b"ann".to_vec() }], [DbCell { tag: C_NULL, data: [] }]] }
+    let b = DbAnswer.write(a)
+    let .Some(back) = DbAnswer.read(b) else { assert false; return }
+    assert back.describe() == "select 1 -> 2 rows: id=7, name=ann; id=null"
+    for n in 0..b.len() { assert DbAnswer.read(b[0..n]) is .None }
+    let bad = Vec.new<u8>()
+    for i in 0..64 { bad.push(255u8) }
+    assert DbAnswer.read(bad) is .None
+}

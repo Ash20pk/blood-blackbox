@@ -89,6 +89,12 @@ fn short(b: [u8]) -> str {
     if b.len() > n { "$s... (${b.len()} bytes)" } else { s }
 }
 
+fn database(v: [u8]) -> str {
+    let .Some(a) = blackbox.DbAnswer.read(v) else { return short(v) }
+    let line = a.describe()
+    if line.len() > 600 { "${std.text.from_utf8_lossy(std.bytes.of_str(line)[0..600])}..." } else { line }
+}
+
 /// One thing a request received.
 struct Step { kind: str, text: str }
 
@@ -103,7 +109,7 @@ fn steps_of(c: blackbox.Crash) -> Vec<Step> {
         let k = (h & 255).to_u8()
         let v = c.answers[at + 8..at + 8 + n]
         let number = k == blackbox.K_CLOCK || k == blackbox.K_WEB_HEAD || k == blackbox.K_COUNT
-        let text = if number && n >= 8 { "${std.bytes.load_u64_le(v, 0)}" } else if k == blackbox.K_RANDOM { "$n bytes" } else { short(v) }
+        let text = if number && n >= 8 { "${std.bytes.load_u64_le(v, 0)}" } else if k == blackbox.K_RANDOM { "$n bytes" } else if k == blackbox.K_DB { database(v) } else if k == blackbox.K_DB_FAILED && n >= 16 { short(v[16..n]) } else { short(v) }
         all.push(Step { kind: blackbox.kind_name(k), text })
         at += 8 + (n + 7) / 8 * 8
     }
@@ -172,7 +178,7 @@ fn keep(file: str, wanted: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         if file.contains(".crash-") || file.contains(".fail-") { std.sys.Fs.remove(file)? }
     } catch { e => { out("blackbox: couldn't save it: $e\n"); return 2 } }
     out("Saved as $to. Commit it, and `blackbox test ./app` will check it from now on.\n")
-    if c.hidden > 0 { out("${c.hidden} secrets were hidden. ") }
+    if c.hidden > 0 { out("${c.hidden} ${if c.hidden == 1 { "secret was" } else { "secrets were" }} hidden. ") }
     out("Look through it for customer data first: blackbox show $to\n")
     0
 }

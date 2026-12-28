@@ -1,0 +1,9 @@
+/// Records what a database answered, for `blackbox`. Works with every database behind `sql.Db`.
+Package {
+    name: "blackbox_sql", version: "0.3.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "blackbox", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

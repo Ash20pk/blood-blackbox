@@ -136,3 +136,35 @@ pub fn hide_secrets(mut b: [u8], h: Hide) -> u64 {
     }
     found
 }
+
+/// Covers `value` whole when `name` names a secret, or else the secrets inside it. Answers how many.
+pub fn hide_value(name: str, mut value: Vec<u8>, h: Hide) -> u64 {
+    if value.len() == 0 { return 0 }
+    if !is_secret(std.bytes.of_str(name), h) { return hide_secrets(mut value, h) }
+    for i in 0..value.len() { value[i] = cover(value[i]) }
+    1
+}
+
+/// Covers every quoted value of a statement that mentions a secret, such as
+/// `insert into users (name, password) values ('ann', '...')`. Answers how many.
+pub fn hide_sql(mut b: Vec<u8>, h: Hide) -> u64 {
+    if h.off { return 0 }
+    let secret = false
+    let quotes = false
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\'' { quotes = true }
+        if !is_name(b[i]) { i += 1; continue }
+        let a = i
+        while i < b.len() && is_name(b[i]) { i += 1 }
+        if !secret && is_secret(b[a..i], h) { secret = true }
+    }
+    if !secret || !quotes { return 0 }
+    let found: u64 = 0
+    let inside = false
+    for k in 0..b.len() {
+        if b[k] == '\'' { inside = !inside; if inside { found += 1 } }
+        else if inside { b[k] = cover(b[k]) }
+    }
+    found
+}

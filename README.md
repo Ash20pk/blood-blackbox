@@ -2,7 +2,7 @@
 
 A flight recorder for Blood web servers.
 
-It writes down everything a request gets from outside: the time, random numbers, files, replies from other servers, answers from your own data. If the server crashes or answers with a 5xx, you run that exact request again on your own machine, as often as you like, with nothing else running.
+It writes down everything a request gets from outside: the time, random numbers, files, database answers, replies from other servers, answers from your own data. If the server crashes or answers with a 5xx, you run that exact request again on your own machine, as often as you like, with nothing else running.
 
 ```
 $ blackbox replay ./shop shop.box
@@ -64,10 +64,31 @@ provide { std.sys.Host, Stock.Memory(shelf) } {
 
 - `blackbox.Rec.Clock`, `.Random`, `.Files` and `.Web` record the time, random numbers, files and calls to other servers. List the ones your app asks for.
 - `Stock.Rec` comes from `@derive(blackbox.Record)` above `service Stock`. Its types need `@derive(std.Json)`.
+- `blackbox_sql.Rec.Db` records your database, see below.
 - The app goes after those, and `blackbox.Requests` goes last.
 - With several workers, call `blackbox.asked()` once outside `parallel_for` and pass it in. Each worker gets its own file: `shop.box`, `shop.box.2` and so on. `example/` does this.
 
 If the last run was interrupted, its recording is copied to `shop.box.crash-TIME` at the next start. The newest 20 are kept for each worker.
+
+## Databases
+
+If your app asks for `sql.Db`, `blackbox add` also adds the `blackbox_sql` package from this repo and puts `blackbox_sql.Rec.Db` in front of your app. Every statement and its answer is recorded: rows, transactions, savepoints, batches and errors.
+
+```
+  1. a database answer: begin
+  2. a database answer: select id, credit from users where name = $1 -> 1 row: id=2, credit=50
+  3. a database answer: insert into orders (user_id, cents) values ($1, $2) -> changed 1
+  4. a failed database call: breaks a rule: update users set credit = credit - $1 where id = $2
+  5. a database answer: rollback
+  then it answered 500
+```
+
+The recorded request never touches the database in a replay. It can be switched off, or its data can have changed since. Tested with Postgres 17. It should work with any database behind `sql.Db`, but we haven't tried others.
+
+- Your start-up code still runs for real, including anything it asks the database, such as migrations. Point replays at a test database if yours does that.
+- Columns named like a secret (`password`, `api_token`) are covered, and so are quoted values in a statement that mentions one. Everything else in the rows a request reads is recorded, customer data included.
+- The values you pass in (`$1`, `$2`) aren't recorded. A replay notices when the statement changed, not when only its values did.
+- `sql.pg.Pg` (notify, `begin_with`) and connections you take from the pool yourself aren't recorded.
 
 ## Turn a bug into a test
 
@@ -130,13 +151,15 @@ About 1 to 3 µs of CPU per request. Apple silicon Mac, Blood 0.0.25, 4 workers,
 | Refill (1 recorded answer) | 12.0 µs | 13.3 µs |
 | Payment turned away at login | 12.4 µs | 14.6 µs |
 
+A request with one Postgres query on the same machine went from 18.0 µs to 20.6 µs (1 worker, 8 connections, median of 6 runs).
+
 Single runs vary by a few µs. The file is 1 MB for each worker and doesn't grow.
 
 ## Limits
 
 - One request at a time per worker, which is how `http.serve_on` works. Work a request does in parallel is flagged, not recorded.
 - Files mapped into memory are flagged, not recorded. A replay stops and says so.
-- Services from other packages (a Postgres client, say), raw sockets, environment settings and programs your app starts aren't recorded, and a replay really uses them. `blackbox add` lists the ones it finds. Point replays at a test database.
+- Services from other packages (except `http.Client` and `sql.Db`), raw sockets, environment settings and programs your app starts aren't recorded, and a replay really uses them. `blackbox add` lists the ones it finds. Point replays at test accounts.
 - Only crashes and 5xx answers are kept. A wrong answer with a 200 isn't noticed.
 - A replay runs your start-up code for real before the recorded request, so the port must be free.
 - What a layer keeps in its own memory isn't recorded unless it sits behind a tagged service. A replay starts with it fresh.

@@ -3,7 +3,7 @@
 namespace blackbox_cli
 
 const HOME: str = "https://github.com/Ash20pk/blood-blackbox"
-const TAG: str = "v0.2.0"
+const TAG: str = "v0.3.0"
 const CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
 /// How often the compiler's advice is followed before giving up.
 const TRIES: u64 = 40
@@ -29,6 +29,8 @@ struct Project {
     sources: Vec<Source>
     decls: Vec<Decl>
     provides: Vec<Provide>
+    /// Whether a layer asks for `sql.Db`.
+    database: bool
 }
 
 /// What the compiler has taught us so far.
@@ -68,7 +70,7 @@ fn add(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sy
         out("blackbox add: no package.blood in ${if folder == "." { "this folder" } else { folder }}. Run it in your app's folder, or name the folder: blackbox add path/to/app\n")
         return 2
     }
-    let p = Project { root: folder.clone(), blood: std.sys.Env.var("BLOOD") ?? "blood", from, tag, sources: [], decls: [], provides: [] }
+    let p = Project { root: folder.clone(), blood: std.sys.Env.var("BLOOD") ?? "blood", from, tag, sources: [], decls: [], provides: [], database: false }
     read_all(mut p, folder, 0)
     for s in p.sources {
         if s.text.contains("blackbox.Requests") { out("Black box is already in this app, in ${s.path}.\n"); return 0 }
@@ -77,6 +79,7 @@ fn add(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sy
         for d in declarations(p.sources[f], f) { p.decls.push(d.clone()) }
         for x in provides(p.sources[f], f) { p.provides.push(x.clone()) }
     }
+    p.database = p.decls.any({ d => d.word == "layer" && d.needs.contains("sql.Db") })
     let sites = find_sites(p)
     if sites.len() == 0 { return no_site(p) }
     out("Checking that the app compiles as it is... ")
@@ -279,13 +282,20 @@ fn install(p: Project, sites: [u64], mut saved: Vec<Saved>) -> Option<str> needs
     .Some("the package's permissions couldn't be settled")
 }
 
+/// The recorder, and its database part when the app has one.
 fn add_dep(p: Project, dir: str, mut saved: Vec<Saved>) needs { std.sys.Fs } {
     let file = "$dir/package.blood"
     let text = std.sys.Fs.read_text(file) ?? ""
-    if text.contains("name: \"blackbox\"") { return }
+    let more = Vec.new<str>()
+    if !text.contains("name: \"blackbox\"") { more.push(dep(p, "blackbox", "blackbox")) }
+    if p.database && !text.contains("name: \"blackbox_sql\"") { more.push(dep(p, "blackbox_sql", "sql")) }
+    if more.len() == 0 { return }
     keep_copy(file, mut saved)
-    let dep = "Dep { name: \"blackbox\", source: .Git { url: \"${p.from}\", tag: \"${p.tag}\", path: \"blackbox\" }, caps: $CAPS }"
-    std.sys.Fs.write(file, std.bytes.of_str(with_entries(text, "deps", [dep]))) ?? ()
+    std.sys.Fs.write(file, std.bytes.of_str(with_entries(text, "deps", more))) ?? ()
+}
+
+fn dep(p: Project, name: str, folder: str) -> str {
+    "Dep { name: \"$name\", source: .Git { url: \"${p.from}\", tag: \"${p.tag}\", path: \"$folder\" }, caps: $CAPS }"
 }
 
 /// Adds `more` to the list called `key`, or adds the list.
@@ -380,7 +390,7 @@ fn gather(p: Project, x: Provide, k: u64, learned: Learned, mut found: Found, mu
 fn want(p: Project, x: Provide, need: str, ns: str, learned: Learned, mut found: Found, mut warnings: Vec<str>, depth: u64) {
     let layer = match need {
         "std.sys.Clock" => "blackbox.Rec.Clock", "std.sys.Random" => "blackbox.Rec.Random", "std.sys.Fs" => "blackbox.Rec.Files"
-        "http.Client" => "blackbox.Rec.Web", _ => ""
+        "http.Client" => "blackbox.Rec.Web", "sql.Db" => "blackbox_sql.Rec.Db", _ => ""
     }
     if layer.len() > 0 { if !found.records.contains(layer) { found.records.push(layer) }; return }
     // Writing to the terminal and the app itself don't change what a request does.
@@ -706,7 +716,7 @@ fn report_setup(p: Project, saved: [Saved]) needs { std.sys.Stdio } {
 fn friendly(r: str) -> str {
     match r {
         "blackbox.Rec.Clock" => "the time", "blackbox.Rec.Random" => "random numbers", "blackbox.Rec.Files" => "files"
-        "blackbox.Rec.Web" => "calls to other servers", _ => "answers of ${r[0..r.len() - 4]}"
+        "blackbox.Rec.Web" => "calls to other servers", "blackbox_sql.Rec.Db" => "database answers", _ => "answers of ${r[0..r.len() - 4]}"
     }
 }
 

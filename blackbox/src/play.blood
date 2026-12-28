@@ -69,7 +69,7 @@ pub fn kind_name(k: u8) -> str {
         0 => "the request", 1 => "the time", 2 => "random bytes", 3 => "a file", 4 => "a failed file call"
         5 => "a finished file call", 6 => "whether a file exists", 7 => "a web reply", 8 => "web reply headers"
         9 | 10 => "a web reply body", 11 => "a failed web call", 12 => "a number of web replies", 13 => "a number about a file", 14 => "file details", 15 => "a folder list"
-        16 => "an answer from your own data", 17 => "a failure from your own data", 250 => "something not recorded"
+        16 => "an answer from your own data", 17 => "a failure from your own data", 18 => "a database answer", 19 => "a failed database call", 250 => "something not recorded"
         _ => "something unknown"
     }
 }
@@ -78,7 +78,7 @@ pub fn kind_name(k: u8) -> str {
 /// `blackbox replay`, it runs the recorded request through the app and exits.
 pub fn replay_if_asked() needs { http.App, Box, std.sys.Stdio, std.sys.Process } {
     let .Some(c) = Box.crash() else { return }
-    if c.hidden > 0 { std.sys.Stdio.eprintln("blackbox: ${c.hidden} secrets were hidden, so code that checks them can behave differently") }
+    if c.hidden > 0 { std.sys.Stdio.eprintln("blackbox: ${c.hidden} ${if c.hidden == 1 { "secret was" } else { "secrets were" }} hidden, so code that checks them can behave differently") }
     if (c.problems & CUT) != 0 { std.sys.Stdio.eprintln("blackbox: the recording ran out of room, so the replay stops early") }
     if (c.problems & PARALLEL) != 0 { std.sys.Stdio.eprintln("blackbox: the request did several things at once, which isn't recorded yet") }
     let status = http.call_raw(c.request, http.Config {}).status

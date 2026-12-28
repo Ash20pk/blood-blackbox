@@ -1,0 +1,64 @@
+/// Records a made-up database, then replays with one that is switched off.
+namespace checks
+
+/// Answers with every kind of value and every kind of failure.
+priv layer Db.Fake: sql.Db {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if s.starts_with("fail ") {
+            match std.num.parse_i64(s[5..s.len()]) ?? 0i64 {
+                0 => fail .Connection, 1 => fail .Busy, 2 => fail .Timeout, 3 => fail .UniqueViolation, 4 => fail .ForeignKeyViolation
+                5 => fail .Constraint, 6 => fail .Syntax { at: 41 }, 7 => fail .NotFound, 8 => fail .Decode, 9 => fail .Transaction
+                10 => fail .MigrationMismatch { version: -3 }, 11 => fail .Usage, _ => fail .Internal
+            }
+        }
+        if kind is .Exec { return .Exec { changes: 3 } }
+        let ext = sql.Val.Ext { dialect: .Duckdb, tag: 4000000000, binary: true, bytes: [0u8, 9u8] }
+        .Rows { rows: sql.Rows { columns: ["a", "b", "c", "d", "e", "f", "g", "h"], items: [
+            sql.Record { vals: [.Null, .Bool(true), .Int(-5), .Real(0.1), .Text("caf\u{e9} \n"), .Bytes([0u8, 255u8]), ext, .Bool(false)] },
+            sql.Record { vals: [] },
+        ] } }
+    }
+    fn exec_script(s: str) fails { sql.Error } { () }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { 77 }
+    fn commit(tx_id: u64) fails { sql.Error } { if tx_id != 77 { fail .Transaction } }
+    fn rollback(tx_id: u64) fails { sql.Error } { fail .Connection }
+}
+
+/// Any call here means that a replay touched the database, and gives an answer Db.Fake never does.
+priv layer Db.Off: sql.Db {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail .MigrationMismatch { version: 999 } }
+    fn exec_script(s: str) fails { sql.Error } { fail .MigrationMismatch { version: 999 } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { fail .MigrationMismatch { version: 999 } }
+    fn commit(tx_id: u64) fails { sql.Error } { fail .MigrationMismatch { version: 999 } }
+    fn rollback(tx_id: u64) fails { sql.Error } { fail .MigrationMismatch { version: 999 } }
+}
+
+priv fn ask() -> str needs { sql.Db } {
+    let s = ""
+    s.push(try { "${sql.Db.run(.Auto, .Query, "select everything", [], 0)?}" } catch { e => " $e" })
+    for i in 0..13 { s.push(try { "${sql.Db.run(.Auto, .Exec, "fail $i", [], 0)?}" } catch { e => " $e" }) }
+    s.push(try { sql.Db.exec_script("create; create")?; " script" } catch { e => " $e" })
+    s.push(try { let id = sql.Db.begin(.Deferred)?; sql.Db.run_savepoint(id, .Save, 2)?; sql.Db.commit(id)?; " id $id" } catch { e => " $e" })
+    s.push(try { sql.Db.commit(5)?; " done" } catch { e => " $e" })
+    s.push(try { sql.Db.rollback(77)?; " back" } catch { e => " $e" })
+    let two: Vec<sql.BatchOp> = [sql.BatchOp { kind: .Exec, sql: "one", params: [] }, sql.BatchOp { kind: .Query, sql: "two", params: [] }]
+    s.push(try { "${sql.Db.run_batch(.Auto, two)?}" } catch { e => " $e" })
+    let bad: Vec<sql.BatchOp> = [sql.BatchOp { kind: .Exec, sql: "one", params: [] }, sql.BatchOp { kind: .Exec, sql: "fail 5", params: [] }]
+    s.push(try { "${sql.Db.run_batch(.Auto, bad)?}" } catch { e => " $e" })
+    s
+}
+
+test "a database replays the same while it is off" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blackbox-test3-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let file = "$dir/t.box"
+        let live = provide { Db.Fake, blackbox.File(file, "") } { provide { blackbox_sql.Rec.Db } { blackbox.Box.begin(b"GET / HTTP/1.1\r\n\r\n"); ask() } }
+        let again = provide { Db.Off, blackbox.File(file, file) } { provide { blackbox_sql.Rec.Db } { blackbox.Box.begin(b""); ask() } }
+        assert live == again
+        assert blackbox.word(std.sys.Fs.read(file)?, blackbox.H_PROBLEMS) == 0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

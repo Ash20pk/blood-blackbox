@@ -48,6 +48,8 @@ pub const K_DETAILS: u8 = 14
 pub const K_FOLDER: u8 = 15
 pub const K_ANSWER: u8 = 16
 pub const K_REFUSED: u8 = 17
+pub const K_DB: u8 = 18
+pub const K_DB_FAILED: u8 = 19
 pub const K_UNSUPPORTED: u8 = 250
 
 /// What the recording layers talk to. While a crash is replayed they take their answers from it;
@@ -65,6 +67,10 @@ pub shareable service Box {
     /// The next recorded answer, which must be of `kind`.
     fn take(kind: u8) -> Vec<u8>
     fn peek() -> u8
+    /// `text` with its secrets covered. All of it, when `name` (a column, say) names a secret.
+    fn clean(name: str, text: str) -> str
+    /// A database statement with its secrets covered.
+    fn clean_sql(text: str) -> str
     /// Stops the replay because the code no longer matches the recording.
     fn changed(why: str)
     /// The crash this program was started to replay.
@@ -88,6 +94,8 @@ pub layer File(path: str, asked: str): Box needs { std.sys.Fs, std.sys.Clock, st
     fn replaying() -> bool { desk.replay && reel_on(opened) }
     fn take(kind: u8) -> Vec<u8> { reel_take(opened, kind) }
     fn peek() -> u8 { reel_peek(opened) }
+    fn clean(name: str, text: str) -> str { desk_clean(desk, name, text, false) }
+    fn clean_sql(text: str) -> str { desk_clean(desk, "", text, true) }
     fn changed(why: str) { stop(3, "the code has changed too much: $why") }
     fn crash() -> Option<Crash> { crash_of(opened) }
 }
@@ -105,6 +113,8 @@ pub layer FileWith(path: str, asked: str, room: u64, hide: Hide): Box needs { st
     fn replaying() -> bool { desk.replay && reel_on(opened) }
     fn take(kind: u8) -> Vec<u8> { reel_take(opened, kind) }
     fn peek() -> u8 { reel_peek(opened) }
+    fn clean(name: str, text: str) -> str { desk_clean(desk, name, text, false) }
+    fn clean_sql(text: str) -> str { desk_clean(desk, "", text, true) }
     fn changed(why: str) { stop(3, "the code has changed too much: $why") }
     fn crash() -> Option<Crash> { crash_of(opened) }
 }
@@ -301,6 +311,18 @@ fn desk_depth(d: Desk, deeper: bool) {
         }
         p.release()
     }
+}
+
+fn desk_clean(d: Desk, name: str, text: str, is_sql: bool) -> str {
+    if d.hide.off { return text.clone() }
+    let copy = std.bytes.of_str(text)
+    let n = if is_sql { hide_sql(mut copy, d.hide) } else { hide_value(name, mut copy, d.hide) }
+    if n == 0 { return text.clone() }
+    if !d.replay && d.map.try_pin() is .Some(p) {
+        let _ = p.store_u64_le(H_HIDDEN, p.load_u64_le(H_HIDDEN) + n)
+        p.release()
+    }
+    std.text.from_utf8_lossy(copy)
 }
 
 fn hides(kind: u8) -> bool {
