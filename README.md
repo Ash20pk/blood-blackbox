@@ -25,7 +25,7 @@ Two left when it looked, none when it took one. Someone else got there first.
 
 ## Install the command
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.24.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.25.
 
 ```
 git clone https://github.com/Ash20pk/blood-blackbox
@@ -87,13 +87,13 @@ SHOP_FIXED=1 bin/blackbox replay ./shop example/crash.box
 
 ## Cost
 
-About 1 to 3 µs of CPU per request. Apple silicon Mac, Blood 0.0.24, 4 workers, 32 connections, median of 6 runs (`example/cost.py`):
+About 1 to 3 µs of CPU per request. Apple silicon Mac, Blood 0.0.25, 4 workers, 32 connections, median of 6 runs (`example/cost.py`):
 
 | Request | CPU without | CPU with |
 |---|---|---|
-| Buy (reads a 3.4 KB file, 5 recorded answers) | 40.6 µs | 44.0 µs |
-| Refill (1 recorded answer) | 12.1 µs | 13.1 µs |
-| Payment turned away at login | 11.9 µs | 14.1 µs |
+| Buy (reads a 3.4 KB file, 5 recorded answers) | 41.2 µs | 44.6 µs |
+| Refill (1 recorded answer) | 13.3 µs | 14.0 µs |
+| Payment turned away at login | 13.1 µs | 14.2 µs |
 
 Single runs vary by a few µs. The file is 1 MB for each worker and doesn't grow.
 
