@@ -1,12 +1,14 @@
 /// The `blackbox` command.
 namespace blackbox_cli
 
-const HELP: str = "blackbox: replay crashed requests of a Blood web server
+const HELP: str = "blackbox: replay crashed and failed requests of a Blood web server
 
   blackbox add [FOLDER]           add recording to your app (--dry-run shows the changes only)
   blackbox list [FILE...]         what is in the recordings
-  blackbox show [FILE...]         what the interrupted requests received
-  blackbox replay APP [FILE...]   run the interrupted requests through your app again
+  blackbox show [FILE...]         what the crashed and failed requests received
+  blackbox replay APP [FILE...]   run those requests through your app again
+  blackbox keep FILE [NAME]       save a recording in bugs/ as a test
+  blackbox test APP               run every saved bug: fails if one is back
   blackbox help                   this text
 
 Without FILE, list, show and replay use every recording in this folder.
@@ -24,6 +26,14 @@ pub fn main() -> u8 {
             "replay" => {
                 if a.len() < 2 { out("blackbox replay needs your built app: blackbox replay ./app\n"); return 2 }
                 replay_all(a[1], files(a, 2))
+            }
+            "keep" => {
+                if a.len() < 2 { out("blackbox keep needs a recording: blackbox keep app.box.fail-500-GET-buy-N\n"); return 2 }
+                keep(a[1], if a.len() > 2 { a[2].clone() } else { "" })
+            }
+            "test" => {
+                if a.len() < 2 { out("blackbox test needs your built app: blackbox test ./app\n"); return 2 }
+                test_all(a[1])
             }
             _ => { out("blackbox: there is no `${a[0]}` command\n\n$HELP"); 2 }
         }
@@ -60,7 +70,7 @@ fn problems(p: u64) -> str {
 fn list(file: str) needs { std.sys.Stdio, std.sys.Fs } {
     let d = std.sys.Fs.read(file) ?? Vec.new<u8>()
     if !blackbox.is_recording(d) { return }
-    let state = if blackbox.interrupted(d) { "INTERRUPTED" } else { "fine" }
+    let state = if blackbox.interrupted(d) { "INTERRUPTED" } else if blackbox.failed(d) { "FAILED with ${blackbox.word(d, blackbox.H_STATUS)}" } else { "fine" }
     out("$file: ${blackbox.word(d, blackbox.H_REQUESTS)} requests, last one $state, ${blackbox.word(d, blackbox.H_LENGTH)} bytes, ${blackbox.word(d, blackbox.H_HIDDEN)} secrets hidden${problems(blackbox.word(d, blackbox.H_PROBLEMS))}\n")
 }
 
@@ -88,26 +98,87 @@ fn show(file: str) needs { std.sys.Stdio, std.sys.Fs } {
         at += 8 + (n + 7) / 8 * 8
         step += 1
     }
-    out("  then it stopped\n")
+    out(if c.status == 0 { "  then it stopped\n" } else { "  then it answered ${c.status}\n" })
 }
 
-/// 0 when no request crashed again, 1 when one did, 3 or 4 when one couldn't be replayed.
+/// What happened when a recording was run again. `code` is the exit code it asks for.
+struct Outcome { word: str, code: u8, said: str }
+
+fn replay_one(app: str, file: str) -> Outcome needs { std.sys.Process, std.sys.Env } {
+    let r = try { run(app, [], "", "BLACKBOX_REPLAY", file)? } catch { e => { return Outcome { word: "COULDN'T START", code: 2, said: "blackbox: couldn't start $app: $e\n" } } }
+    let (word, code) = match r.status {
+        .Code { code: 0 } => ("PASSED", 0u8), .Code { code: 2 } => ("COULDN'T START", 2u8), .Code { code: 3 } => ("CODE CHANGED", 3u8)
+        .Code { code: 4 } => ("CAN'T REPLAY", 4u8), .Code { code: 5 } => ("FAILED AGAIN", 1u8), _ => ("CRASHED AGAIN", 1u8)
+    }
+    Outcome { word, code, said: r.stderr.clone() }
+}
+
+/// 0 when every request passed, 1 when one failed or crashed again, 2 to 4 when one couldn't be replayed.
 fn replay_all(app: str, files: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let worst: u8 = 0
     let ran: u64 = 0
     for f in files {
         let .Some(c) = blackbox.Crash.read(std.sys.Fs.read(f) ?? Vec.new<u8>()) else { continue }
         ran += 1
-        let r = try { run(app, [], "", "BLACKBOX_REPLAY", f)? } catch { e => { std.sys.Stdio.eprintln("blackbox: couldn't start $app: $e"); return 2 } }
-        let (word, code) = match r.status {
-            .Code { code: 0 } => ("PASSED", 0u8), .Code { code: 2 } => ("COULDN'T START", 2u8), .Code { code: 3 } => ("CODE CHANGED", 3u8)
-            .Code { code: 4 } => ("CAN'T REPLAY", 4u8), _ => ("CRASHED AGAIN", 1u8)
-        }
-        out("$word  ${first_line(c.request)}  ($f)\n${r.stderr}")
-        if code > worst { worst = code }
+        let r = replay_one(app, f)
+        out("${r.word}  ${first_line(c.request)}  ($f)\n${r.said}")
+        if r.code > worst { worst = r.code }
     }
-    if ran == 0 { out("No interrupted requests: nothing crashed.\n") }
+    if ran == 0 { out("No crashed or failed requests.\n") }
     worst
+}
+
+const BUGS: str = "bugs"
+
+/// Moves a recording into `bugs/`, where `blackbox test` finds it.
+fn keep(file: str, wanted: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let d = std.sys.Fs.read(file) ?? Vec.new<u8>()
+    let .Some(c) = blackbox.Crash.read(d) else { out("blackbox: no crashed or failed request in $file\n"); return 2 }
+    let base = if wanted.len() > 0 { wanted.clone() } else { "${if c.status == 0 { "crash" } else { "${c.status}" }}-${blackbox.route_name(c.request)}" }
+    if base.contains("/") || base.starts_with(".") { out("blackbox: a name can't contain / or start with a dot\n"); return 2 }
+    let to = "$BUGS/$base.box"
+    let n: u64 = 2
+    while std.sys.Fs.exists(to) ?? false {
+        if wanted.len() > 0 { out("blackbox: $to is already there\n"); return 2 }
+        to = "$BUGS/$base-$n.box"
+        n += 1
+    }
+    let used = Vec.new<u8>()
+    used.push_bytes(d[0..blackbox.HEAD + blackbox.word(d, blackbox.H_LENGTH)])
+    try {
+        std.sys.Fs.make_dir_all(BUGS)?
+        std.sys.Fs.write(to, used)?
+        // `blackbox add` keeps recordings out of Git. These ones belong in it.
+        let ignore = std.sys.Fs.read_text(".gitignore") ?? ""
+        if ignore.contains("*.box") && !ignore.contains("!/$BUGS/") { std.sys.Fs.write(".gitignore", std.bytes.of_str("${ignore.trim_end()}\n!/$BUGS/*.box\n"))? }
+        // The app's own live file stays; a copy of a crash or failure has done its job.
+        if file.contains(".crash-") || file.contains(".fail-") { std.sys.Fs.remove(file)? }
+    } catch { e => { out("blackbox: couldn't save it: $e\n"); return 2 } }
+    out("Saved as $to. Commit it, and `blackbox test ./app` will check it from now on.\n")
+    if c.hidden > 0 { out("${c.hidden} secrets were hidden. ") }
+    out("Look through it for customer data first: blackbox show $to\n")
+    0
+}
+
+/// Runs every saved bug: 0 when none is back, 1 when one is, 2 to 4 when one couldn't be checked.
+fn test_all(app: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let names = Vec.new<str>()
+    for e in std.sys.Fs.list(BUGS) ?? Vec.new<std.sys.DirEntry>() { if e.name.ends_with(".box") { names.push(e.name.clone()) } }
+    names.sort()
+    if names.len() == 0 { out("No saved bugs yet. Save one with: blackbox keep FILE\n"); return 0 }
+    let (back, unsure): (u64, u64) = (0, 0)
+    let unsure_code: u8 = 0
+    for n in names {
+        let r = replay_one(app, "$BUGS/$n")
+        match r.code {
+            0 => out("ok       $n\n")
+            1 => { back += 1; out("BACK     $n\n${r.said}") }
+            _ => { unsure += 1; unsure_code = std.num.max(unsure_code, r.code); out("UNSURE   $n: ${r.word}\n${r.said}") }
+        }
+    }
+    out("\n${names.len()} saved bugs: ${names.len() - back - unsure} still fixed, $back back, $unsure couldn't be checked\n")
+    if unsure > 0 { out("When the code has changed too much for a recording, delete it or record the bug again.\n") }
+    if back > 0 { 1 } else { unsure_code }
 }
 
 /// Runs a program with one more environment variable.

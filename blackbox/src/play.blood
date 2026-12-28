@@ -1,17 +1,19 @@
 /// Playback: gives a recorded request its answers again, in the same order.
 namespace blackbox
 
-/// One interrupted request.
+/// One request that crashed the app, or that it answered with a 5xx.
 pub struct Crash {
     pub request: Vec<u8>
     pub answers: Vec<u8>
     pub hidden: u64
     pub problems: u64
+    /// What the app answered, or 0 when it crashed.
+    pub status: u64
 }
 
-/// Reads the interrupted request out of a recording.
+/// Reads the crashed or failed request out of a recording.
 pub fn Crash.read(d: [u8]) -> Option<Crash> {
-    if !interrupted(d) || word(d, H_LENGTH) < 8 { return .None }
+    if (!interrupted(d) && !failed(d)) || word(d, H_LENGTH) < 8 { return .None }
     let end = HEAD + word(d, H_LENGTH)
     let head = std.bytes.load_u64_le(d, HEAD)
     let n = head >> 8
@@ -22,7 +24,7 @@ pub fn Crash.read(d: [u8]) -> Option<Crash> {
     request.push_bytes(d[HEAD + 8..HEAD + 8 + n])
     let answers = Vec.with_capacity<u8>(end - after)
     answers.push_bytes(d[after..end])
-    .Some(Crash { request, answers, hidden: word(d, H_HIDDEN), problems: word(d, H_PROBLEMS) })
+    .Some(Crash { request, answers, hidden: word(d, H_HIDDEN), problems: word(d, H_PROBLEMS), status: if failed(d) { word(d, H_STATUS) } else { 0u64 } })
 }
 
 struct Reel { data: Vec<u8>, at: u64, steps: u64, on: bool }
@@ -40,7 +42,7 @@ fn reel_peek(m: std.sync.Mutex<Opened>) -> u8 {
 }
 
 /// Exit codes: 0 the code got past the crash, 2 no recording, 3 the code asked for something else
-/// than it did when it was recorded, 4 the request used something the black box can't record.
+/// than it did when it was recorded, 4 the request used something the black box can't record, 5 the app answered with a 5xx.
 fn reel_take(m: std.sync.Mutex<Opened>, kind: u8) -> Vec<u8> needs { std.sys.Process, std.sys.Stdio } {
     std.sync.Mutex.with<Opened, Vec<u8>>(m) { mut o =>
         if o.reel.at + 8 > o.reel.data.len() { stop(0, "no crash: the code used all ${o.reel.steps} recorded answers and carried on") }
@@ -80,5 +82,6 @@ pub fn replay_if_asked() needs { http.App, Box, std.sys.Stdio, std.sys.Process }
     if (c.problems & CUT) != 0 { std.sys.Stdio.eprintln("blackbox: the recording ran out of room, so the replay stops early") }
     if (c.problems & PARALLEL) != 0 { std.sys.Stdio.eprintln("blackbox: the request did several things at once, which isn't recorded yet") }
     let status = http.call_raw(c.request, http.Config {}).status
-    stop(0, "no crash: the app answered $status")
+    if status >= 500 { stop(5, "the app answered $status") }
+    stop(0, "the app answered $status")
 }

@@ -2,7 +2,8 @@
 /// program dies, and recording needs no disk writes.
 ///
 /// A 128-byte head, then the answers. Head: 0 `BLACKBX2`, 8 room, 16 state (1 = handling a request),
-/// 24 length, 32 requests seen, 40 secrets hidden, 48 thread, 56 problems, 64 depth. An answer is a
+/// 24 length, 32 requests seen, 40 secrets hidden, 48 thread, 56 problems, 64 depth,
+/// 72 the status the app answered. State 2 is a kept copy of a request the app answered with a 5xx. An answer is a
 /// word `kind | size << 8`, then its bytes padded to 8.
 namespace blackbox
 
@@ -17,6 +18,7 @@ pub const H_HIDDEN: u64 = 40
 pub const H_THREAD: u64 = 48
 pub const H_PROBLEMS: u64 = 56
 pub const H_DEPTH: u64 = 64
+pub const H_STATUS: u64 = 72
 
 pub const CUT: u64 = 1
 pub const PARALLEL: u64 = 2
@@ -25,6 +27,8 @@ pub const UNSUPPORTED: u64 = 4
 /// How many workers can record at once, and how many old crashes are kept for each.
 const MOST_WORKERS: u64 = 1024
 const MOST_CRASHES: u64 = 20
+/// How many different failed requests are kept.
+const MOST_FAILURES: u64 = 100
 
 pub const K_REQUEST: u8 = 0
 pub const K_CLOCK: u8 = 1
@@ -50,7 +54,8 @@ pub const K_UNSUPPORTED: u8 = 250
 /// otherwise they do the real thing and put the answer in it.
 pub shareable service Box {
     fn begin(raw: [u8])
-    fn end()
+    /// The app answered with `status`. A 5xx is kept in a file of its own.
+    fn end(status: u16)
     fn put(kind: u8, data: [u8])
     /// Starts an answer that may ask for other answers on its way. Those aren't recorded.
     fn enter()
@@ -76,7 +81,7 @@ pub layer File(path: str, asked: str): Box needs { std.sys.Fs, std.sys.Clock, st
     defer desk_close(move opened)
     let desk: Desk = desk_of(opened)
     fn begin(raw: [u8]) { if desk.replay { reel_switch(opened, true) } else { desk_begin(desk, raw) } }
-    fn end() { if desk.replay { reel_switch(opened, false) } else { desk_end(desk) } }
+    fn end(status: u16) { if desk.replay { reel_switch(opened, false) } else { desk_end(desk, path, status) } }
     fn put(kind: u8, data: [u8]) { desk_put(desk, kind, data) }
     fn enter() { desk_depth(desk, true) }
     fn leave() { desk_depth(desk, false) }
@@ -93,7 +98,7 @@ pub layer FileWith(path: str, asked: str, room: u64, hide: Hide): Box needs { st
     defer desk_close(move opened)
     let desk: Desk = desk_of(opened)
     fn begin(raw: [u8]) { if desk.replay { reel_switch(opened, true) } else { desk_begin(desk, raw) } }
-    fn end() { if desk.replay { reel_switch(opened, false) } else { desk_end(desk) } }
+    fn end(status: u16) { if desk.replay { reel_switch(opened, false) } else { desk_end(desk, path, status) } }
     fn put(kind: u8, data: [u8]) { desk_put(desk, kind, data) }
     fn enter() { desk_depth(desk, true) }
     fn leave() { desk_depth(desk, false) }
@@ -140,7 +145,7 @@ fn desk_open(path: str, room: u64, hide: Hide, asked: str) -> Opened needs { std
     let size = (std.num.max(room, 4096) + 4095) / 4096 * 4096
     if asked.len() > 0 {
         let crash = Crash.read(std.sys.Fs.read(asked) ?? Vec.new<u8>())
-        if crash is .None { stop(2, "no interrupted request in $asked") }
+        if crash is .None { stop(2, "no crashed or failed request in $asked") }
         return Opened { map: std.SharedReadWriteMap.empty(), fd: only_one(asked), room: 0, hide: hide.clone(), reel: Reel.of(crash), crash }
     }
     for n in 1..MOST_WORKERS + 1 {
@@ -211,6 +216,9 @@ pub fn is_recording(d: [u8]) -> bool {
 /// Whether `d` is a recording that stopped in the middle of a request.
 pub fn interrupted(d: [u8]) -> bool { is_recording(d) && word(d, H_STATE) == 1 }
 
+/// Whether `d` is a kept copy of a request the app answered with a 5xx.
+pub fn failed(d: [u8]) -> bool { is_recording(d) && word(d, H_STATE) == 2 }
+
 /// The word at `at` in the head of a recording.
 pub fn word(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
 
@@ -228,11 +236,61 @@ fn desk_begin(d: Desk, raw: [u8]) {
     desk_put(d, K_REQUEST, raw)
 }
 
-fn desk_end(d: Desk) {
+fn desk_end(d: Desk, path: str, status: u16) needs { std.sys.Fs, std.sys.Stdio } {
+    let failed = Vec.new<u8>()
     if d.map.try_pin() is .Some(p) {
+        let _ = p.store_u64_le(H_STATUS, status.to_u64())
+        if status >= 500 {
+            let n = HEAD + p.load_u64_le(H_LENGTH)
+            let i: u64 = 0
+            while i < n { failed.push_bytes(u64_bytes(if i == H_STATE { 2 } else { p.load_u64_le(i) })); i += 8 }
+        }
         let _ = p.store_u64_le(H_STATE, 0)
         p.release()
     }
+    if failed.len() > 0 { keep_failure(path, failed, status) }
+}
+
+/// Keeps the first request of each kind that failed: `path.fail-500-GET-buy-N`. A busy server that
+/// fails all the time therefore writes one file, not thousands.
+fn keep_failure(path: str, d: [u8], status: u16) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(c) = Crash.read(d) else { return }
+    let to = "$path.fail-$status-${route_name(c.request)}"
+    if std.sys.Fs.exists(to) ?? true { return }
+    let (folder, start) = split_path("$path.fail-")
+    let n: u64 = 0
+    for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() { if e.name.starts_with(start) { n += 1 } }
+    if n >= MOST_FAILURES { return }
+    let copy = Vec.with_capacity<u8>(d.len())
+    copy.push_bytes(d)
+    try {
+        std.sys.Fs.write_atomic(to, copy)?
+        std.sys.Stdio.eprintln("blackbox: a request was answered with $status, recorded in $to")
+    } catch { e => std.sys.Stdio.eprintln("blackbox: couldn't keep a failed request: $e") }
+}
+
+/// `GET /buy/5?x=1 HTTP/1.1` as `GET-buy-N`: safe in a file name, and the same for every number.
+pub fn route_name(request: [u8]) -> str {
+    let out = Vec.new<u8>()
+    let spaces: u64 = 0
+    for b in request {
+        if b == ' ' { spaces += 1 }
+        if spaces == 2 || b == '?' || b == '\r' || out.len() >= 60 { break }
+        let digit = b >= '0' && b <= '9'
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let c: u8 = if digit { 'N' } else if letter { b } else { '-' }
+        if (c == '-' || c == 'N') && out.len() > 0 && out[out.len() - 1] == c { continue }
+        out.push(c)
+    }
+    while out.len() > 0 && out[out.len() - 1] == '-' { out.truncate(out.len() - 1) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The folder a path is in, and the name at its end.
+fn split_path(path: str) -> (str, str) {
+    let slash = path.rfind("/") ?? path.len()
+    if slash == path.len() { return (".", path.clone()) }
+    (path[0..slash + 1].clone(), path[slash + 1..path.len()].clone())
 }
 
 fn desk_depth(d: Desk, deeper: bool) {

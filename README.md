@@ -111,4 +111,4 @@ Single runs vary by a few µs. The file is 1 MB for each worker and doesn't grow
 
 ## License
 
-MIT
+Free for noncommercial use under the [PolyForm Noncommercial License](LICENSE.md). If you make money with a product that includes Blackbox, you need a [commercial license](COMMERCIAL.md).

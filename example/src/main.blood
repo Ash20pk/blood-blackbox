@@ -1,4 +1,4 @@
-/// `shop PORT WORKERS`. Set `SHOP_FIXED=1` to run it with both bugs fixed.
+/// `shop PORT WORKERS`. Set `SHOP_FIXED=1` to run it with the bugs fixed.
 namespace shop
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, http.RouteConflict } {

@@ -39,6 +39,7 @@ pub layer Shop(fixed: bool): http.App needs { Stock, http.Client, std.sys.Clock,
         b.add(.Get, "/buy/{id}", 1)?
         b.add(.Get, "/refill/{n}", 2)?
         b.add(.Post, "/pay", 3)?
+        b.add(.Get, "/price/{id}", 4)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
@@ -46,7 +47,8 @@ pub layer Shop(fixed: bool): http.App needs { Stock, http.Client, std.sys.Clock,
         match req.route_id {
             1 => buy(arg, fixed),
             2 => { Stock.refill(arg); http.Response.text(200, "ok\n") },
-            _ => pay(req, fixed),
+            3 => pay(req, fixed),
+            _ => price(arg, fixed),
         }
     }
 }
@@ -73,6 +75,13 @@ fn pay(req: http.Request, fixed: bool) -> http.Response needs { http.Client } {
     let bank = try { http.Client.execute(ask)?.json<BankReply>()? } catch { _ => { return http.Response.text(502, "the bank is not answering\n") } }
     if fixed && bank.rate == 0 { return http.Response.text(502, "the bank gave no rate\n") }
     http.Response.text(200, "paid ${p.amount * 100 / bank.rate}\n")
+}
+
+/// Bug 3: an item that isn't in the price list is the customer's mistake, not a server error.
+fn price(id: u64, fixed: bool) -> http.Response needs { std.sys.Fs } {
+    let list = std.sys.Fs.read_text("prices.txt") ?? ""
+    for line in list.split("\n") { if line.starts_with("$id,") { return http.Response.text(200, "$line\n") } }
+    if fixed { http.Response.text(404, "no price for $id\n") } else { http.Response.text(500, "price list is broken\n") }
 }
 
 @overflow(wrap)

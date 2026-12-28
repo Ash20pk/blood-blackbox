@@ -55,3 +55,10 @@ test "junk isn't a recording" {
     assert !interrupted(junk)
     assert Crash.read(junk) is .None
 }
+
+test "names routes the same for every number" {
+    assert route_name(b"GET /buy/5?x=1 HTTP/1.1\r\n") == "GET-buy-N"
+    assert route_name(b"GET /buy/1234 HTTP/1.1\r\n") == "GET-buy-N"
+    assert route_name(b"POST /a/../../etc HTTP/1.1") == "POST-a-etc"
+    assert route_name(b"") == ""
+}
