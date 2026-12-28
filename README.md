@@ -143,7 +143,7 @@ Single runs vary by a few µs. The file is 1 MB for each worker and doesn't grow
 - A crash inside a tagged service's own code doesn't replay, because the replay swaps that service for its recorded answers.
 - A request that fills its 1 MB stops being recorded, and is flagged. Raise the size with `blackbox.FileWith`.
 - It survives the program dying, `kill -9` included. It isn't built for power loss.
-- Only tested on macOS so far.
+- Every change is checked on Linux (x86-64 and arm64). `blackbox add` has only been tested on macOS so far. Windows is untested.
 
 ## License
 
