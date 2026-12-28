@@ -1,6 +1,6 @@
 # Notes
 
-- `blackbox/` the package, `cli/` the command (`add.blood` and `source.blood` are `blackbox add`), `example/` the shop with two bugs, `checks/` tests that need a disk (they can't live in the package: people who install it would fail to compile).
+- `blackbox/` the package, `cli/` the command (`add.blood` and `source.blood` are `blackbox add`, `dashboard.blood` is `serve` and `send`), `example/` the shop with two bugs, `checks/` tests that need a disk (they can't live in the package: people who install it would fail to compile).
 - `blackbox add` takes the package from this repo at the tag set in `cli/src/add.blood`. Move that tag forward with each release. To try unreleased changes: `blackbox add --from file:///path/to/a/git/copy`.
 
 Checked 2026-12-29 with Blood 0.0.25 on macOS:

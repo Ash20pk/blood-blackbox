@@ -3,7 +3,7 @@
 namespace blackbox_cli
 
 const HOME: str = "https://github.com/Ash20pk/blood-blackbox"
-const TAG: str = "v0.1.0"
+const TAG: str = "v0.2.0"
 const CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
 /// How often the compiler's advice is followed before giving up.
 const TRIES: u64 = 40

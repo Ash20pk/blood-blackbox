@@ -9,6 +9,8 @@ const HELP: str = "blackbox: replay crashed and failed requests of a Blood web s
   blackbox replay APP [FILE...]   run those requests through your app again
   blackbox keep FILE [NAME]       save a recording in bugs/ as a test
   blackbox test APP               run every saved bug: fails if one is back
+  blackbox serve                  the dashboard (--app ./app, --port 4600, --public)
+  blackbox send URL [FILE...]     send crashes and failures to a dashboard
   blackbox help                   this text
 
 Without FILE, list, show and replay use every recording in this folder.
@@ -34,6 +36,11 @@ pub fn main() -> u8 {
             "test" => {
                 if a.len() < 2 { out("blackbox test needs your built app: blackbox test ./app\n"); return 2 }
                 test_all(a[1])
+            }
+            "serve" => serve(a[1..a.len()])
+            "send" => {
+                if a.len() < 2 { out("blackbox send needs the dashboard's address: blackbox send https://blackbox.example.com\n"); return 2 }
+                provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { send(a[1], files(a, 2)) }
             }
             _ => { out("blackbox: there is no `${a[0]}` command\n\n$HELP"); 2 }
         }
@@ -82,22 +89,32 @@ fn short(b: [u8]) -> str {
     if b.len() > n { "$s... (${b.len()} bytes)" } else { s }
 }
 
-fn show(file: str) needs { std.sys.Stdio, std.sys.Fs } {
-    let .Some(c) = blackbox.Crash.read(std.sys.Fs.read(file) ?? Vec.new<u8>()) else { return }
-    out("$file\n  request: ${short(c.request)}\n")
+/// One thing a request received.
+struct Step { kind: str, text: str }
+
+fn steps_of(c: blackbox.Crash) -> Vec<Step> {
+    let all = Vec.new<Step>()
     let at: u64 = 0
-    let step: u64 = 1
     while at + 8 <= c.answers.len() {
         let h = std.bytes.load_u64_le(c.answers, at)
         let n = h >> 8
+        // A recording sent by someone else can claim any length.
+        if n > c.answers.len() - at - 8 { break }
         let k = (h & 255).to_u8()
         let v = c.answers[at + 8..at + 8 + n]
-        let text = if k == blackbox.K_CLOCK || k == blackbox.K_WEB_HEAD || k == blackbox.K_COUNT { "${std.bytes.load_u64_le(v, 0)}" }
-            else if k == blackbox.K_RANDOM { "$n bytes" } else { short(v) }
-        out("  $step. ${blackbox.kind_name(k)}: $text\n")
+        let number = k == blackbox.K_CLOCK || k == blackbox.K_WEB_HEAD || k == blackbox.K_COUNT
+        let text = if number && n >= 8 { "${std.bytes.load_u64_le(v, 0)}" } else if k == blackbox.K_RANDOM { "$n bytes" } else { short(v) }
+        all.push(Step { kind: blackbox.kind_name(k), text })
         at += 8 + (n + 7) / 8 * 8
-        step += 1
     }
+    all
+}
+
+fn show(file: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let .Some(c) = blackbox.Crash.read(std.sys.Fs.read(file) ?? Vec.new<u8>()) else { return }
+    out("$file\n  request: ${short(c.request)}\n")
+    let steps = steps_of(c)
+    for i in 0..steps.len() { out("  ${i + 1}. ${steps[i].kind}: ${steps[i].text}\n") }
     out(if c.status == 0 { "  then it stopped\n" } else { "  then it answered ${c.status}\n" })
 }
 

@@ -287,7 +287,7 @@ pub fn route_name(request: [u8]) -> str {
 }
 
 /// The folder a path is in, and the name at its end.
-fn split_path(path: str) -> (str, str) {
+pub fn split_path(path: str) -> (str, str) {
     let slash = path.rfind("/") ?? path.len()
     if slash == path.len() { return (".", path.clone()) }
     (path[0..slash + 1].clone(), path[slash + 1..path.len()].clone())

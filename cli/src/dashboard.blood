@@ -1,0 +1,266 @@
+/// `blackbox serve`: the dashboard. It shows the recordings of this folder, and the ones other
+/// servers sent here with `blackbox send`.
+namespace blackbox_cli
+
+const RECEIVED: str = "received"
+/// The most recordings one server can have here, so a broken one can't fill the disk.
+const MOST_RECEIVED: u64 = 500
+
+const STYLE: str = """
+:root { --ground: #e9eef0; --sheet: #fbfdfd; --ink: #14242b; --soft: #55686f; --line: #c6d1d5; --orange: #c43c00; --green: #13694a; }
+@media (prefers-color-scheme: dark) { :root { --ground: #132127; --sheet: #1b2c33; --ink: #e8eff1; --soft: #9db0b7; --line: #35484f; --orange: #ff7a3d; --green: #5fcb9d; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 16px/1.5 "Avenir Next", "Segoe UI", system-ui, sans-serif; }
+header { border-top: 10px solid var(--orange); padding: 24px 32px 8px; }
+header a { color: inherit; text-decoration: none; font-size: 26px; font-weight: 700; }
+main { padding: 8px 32px 64px; max-width: 1080px; }
+h1 { font-size: 22px; margin: 24px 0 8px; overflow-wrap: anywhere; } h2 { font-size: 18px; margin: 32px 0 8px; }
+p { max-width: 68ch; margin: 8px 0; } .soft { color: var(--soft); } .bad { color: var(--orange); font-weight: 600; } .good { color: var(--green); font-weight: 600; }
+table { width: 100%; border-collapse: collapse; background: var(--sheet); } th { text-align: left; font-weight: 600; color: var(--soft); }
+th, td { padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; } td { overflow-wrap: anywhere; } th:first-child { width: 46%; }
+a { color: inherit; text-underline-offset: 3px; } a:focus-visible, button:focus-visible { outline: 3px solid var(--orange); outline-offset: 2px; }
+pre { background: var(--sheet); border-left: 4px solid var(--line); padding: 14px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+form { display: inline-block; margin: 8px 8px 8px 0; } button { font: inherit; font-weight: 600; padding: 9px 16px; border: 1px solid var(--ink); background: var(--ink); color: var(--sheet); border-radius: 4px; cursor: pointer; }
+button.quiet { background: transparent; color: var(--ink); } .wide { overflow-x: auto; }
+@media (max-width: 640px) { header, main { padding-left: 16px; padding-right: 16px; } }
+"""
+
+/// One recording on the dashboard. `id` stands for its path, so no path ever comes from a visitor.
+struct Entry { id: str, path: str, from: str, saved: bool, crash: blackbox.Crash, at: i64 }
+
+fn serve(args: [str]) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let (app, port, open): (str, u16, bool) = ("", 4600, false)
+    let i: u64 = 0
+    while i < args.len() {
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "--app" => { app = next; i += 1 }
+            "--port" => { port = (std.num.parse_u64(next) ?? 4600).to_u16(); i += 1 }
+            "--public" => { open = true }
+            _ => { out("blackbox serve [--app ./app] [--port 4600] [--public]\n"); return 2 }
+        }
+        i += 1
+    }
+    let password = std.sys.Env.var("BLACKBOX_PASSWORD") ?? ""
+    if open && password.len() < 12 {
+        out("blackbox: recordings can hold customer data, so --public needs a password of 12 characters or more in BLACKBOX_PASSWORD\n")
+        return 2
+    }
+    out("Dashboard: http://localhost:$port\n")
+    if open { out("Other machines can reach it. Put it behind HTTPS: the password travels with every request.\n") }
+    provide { Dashboard(app, password) } {
+        let config = http.Config { max_body: 4 * 1_048_576 }
+        try { http.serve_with(port, http.ServeOptions { addr: if open { http.ANY_ADDR } else { http.LOOPBACK }, config }, { _ => .Continue })? } catch { std.sys.IoError { kind, .. } => { out("blackbox: couldn't open port $port: $kind\n"); return 2 }, _ => { out("blackbox: the dashboard couldn't start\n"); return 2 } }
+    }
+    0
+}
+
+layer Dashboard(app: str, password: str): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/style.css", 2)?
+        b.add(.Get, "/r/{id}", 3)?
+        b.add(.Post, "/r/{id}/replay", 4)?
+        b.add(.Post, "/r/{id}/keep", 5)?
+        b.add(.Post, "/r/{id}/delete", 6)?
+        b.add(.Post, "/test", 7)?
+        b.add(.Post, "/send/{from}/{name}", 8)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if refused(req, password) is .Some(no) { return no }
+        if http.unmatched_response(req) is .Some(no) { return no }
+        if req.route_id == 1 { return page(200, "Blackbox", home(app)) }
+        if req.route_id == 2 { return http.Response { status: 200, content_type: "text/css; charset=utf-8", headers: "", body: .Text(STYLE.clone()) } }
+        if req.route_id == 7 { return page(200, "Saved tests", tests_page(app)) }
+        if req.route_id == 8 { return receive(req.param(0) ?? "", req.param(1) ?? "", req.body_bytes()) }
+        let id = req.param(0) ?? ""
+        let all = recordings()
+        let found = all.find({ e => e.id == id })
+        let .Some(e) = found else { return page(404, "Not found", html"<h1>That recording isn't here any more</h1><p><a href='/'>Back to the list</a></p>") }
+        match req.route_id {
+            3 => page(200, e.path, details(e, app, html""))
+            4 => {
+                let r = replay_one(app, e.path)
+                page(200, e.path, details(e, app, html"<h2 class='${tone(r.code)}'>${verdict(r)}</h2><pre>${r.said}</pre>"))
+            }
+            5 => { let _ = keep(e.path, ""); home_again() }
+            _ => { std.sys.Fs.remove(e.path) ?? (); home_again() }
+        }
+    }
+}
+
+/// Turns away visitors without the password, other websites, and names that only pretend to be this machine.
+fn refused(req: http.Request, password: str) -> Option<http.Response> {
+    let host = req.header("host") ?? ""
+    if password.len() > 0 {
+        let given = req.header("authorization") ?? ""
+        let sent = if given.starts_with("Basic ") { std.enc.base64_decode_vec(std.bytes.of_str(given[6..given.len()]), .Standard) ?? Vec.new<u8>() } else { Vec.new<u8>() }
+        let text = std.text.from_utf8_lossy(sent)
+        let colon = text.find(":") ?? text.len()
+        let word = if colon < text.len() { text[colon + 1..text.len()] } else { "" }
+        if !std.crypto.ct_eq(std.bytes.of_str(word), std.bytes.of_str(password)) {
+            return .Some(http.Response.text(401, "Any name, and the password in BLACKBOX_PASSWORD.\n").with_header("WWW-Authenticate", "Basic realm=\"blackbox\""))
+        }
+    } else {
+        let name = host[0..host.find(":") ?? host.len()]
+        if name != "localhost" && name != "127.0.0.1" { return .Some(http.Response.text(403, "Open this as localhost.\n")) }
+    }
+    if req.header("origin") is .Some(o) {
+        if o != "http://$host" && o != "https://$host" { return .Some(http.Response.text(403, "That came from another website.\n")) }
+    }
+    .None
+}
+
+fn page(status: u16, title: str, body: html.Html) -> http.Response {
+    http.Response.html(status, html"""
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><link rel="stylesheet" href="/style.css"></head><body><header><a href="/">Blackbox</a></header><main>${body}</main></body></html>
+""")
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        .with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "same-origin")
+}
+
+fn home_again() -> http.Response { http.Response { status: 303, content_type: "", headers: "Location: /\r\n", body: .Empty } }
+
+fn recordings() -> Vec<Entry> needs { std.sys.Fs } {
+    let all = Vec.new<Entry>()
+    look_in("", "this folder", false, mut all)
+    look_in("$BUGS/", "this folder", true, mut all)
+    for e in std.sys.Fs.list(RECEIVED) ?? Vec.new<std.sys.DirEntry>() { if e.kind == .Dir { look_in("$RECEIVED/${e.name}/", e.name, false, mut all) } }
+    all.sort_by({ a, b => b.at.cmp(a.at) })
+    all
+}
+
+fn look_in(folder: str, from: str, saved: bool, mut all: Vec<Entry>) needs { std.sys.Fs } {
+    for f in std.sys.Fs.list(if folder.len() == 0 { "." } else { folder }) ?? Vec.new<std.sys.DirEntry>() {
+        if f.kind != .File || !f.name.contains(".box") { continue }
+        let path = "$folder${f.name}"
+        let .Some(crash) = blackbox.Crash.read(std.sys.Fs.read(path) ?? Vec.new<u8>()) else { continue }
+        let at = try { std.sys.Fs.stat(path)?.modified.ns } catch { _ => 0i64 }
+        all.push(Entry { id: id_of(path), path, from: from.clone(), saved, crash, at })
+    }
+}
+
+@overflow(wrap)
+fn id_of(path: str) -> str {
+    let x: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(path) { x = (x ^ b.to_u64()) * 0x100000001B3u64 }
+    "$x"
+}
+
+fn ago(at: i64) -> str needs { std.sys.Clock } {
+    let s = (std.sys.Clock.wall().ns - at) / 1_000_000_000
+    if s < 60 { "just now" } else if s < 3600 { "${s / 60} min ago" } else if s < 172_800 { "${s / 3600} h ago" } else { "${s / 86_400} days ago" }
+}
+
+fn what(c: blackbox.Crash) -> str { if c.status == 0 { "Crashed" } else { "Answered ${c.status}" } }
+fn tone(code: u8) -> str { if code == 0 { "good" } else { "bad" } }
+
+fn verdict(r: Outcome) -> str {
+    match r.word {
+        "PASSED" => "Fixed: the request gets through now", "CRASHED AGAIN" => "It crashed again", "FAILED AGAIN" => "It failed again"
+        "CODE CHANGED" => "The code has changed too much for this recording", "CAN'T REPLAY" => "This request used something that isn't recorded"
+        _ => "The app couldn't start"
+    }
+}
+
+fn button(action: str, label: str, class: str) -> html.Html { html"<form method='post' action='${action}'><button class='${class}'>${label}</button></form>" }
+
+fn rows(all: [Entry], saved: bool) -> html.Html needs { std.sys.Clock } {
+    let b = html.Buffer.new()
+    for e in all {
+        if e.saved != saved { continue }
+        b.html(html"<tr><td><a href='/r/${e.id}'>${first_line(e.crash.request)}</a></td><td class='bad'>${what(e.crash)}</td><td>${e.from}</td><td>${ago(e.at)}</td></tr>")
+    }
+    b.finish()
+}
+
+fn table(all: [Entry], saved: bool) -> html.Html needs { std.sys.Clock } {
+    html"<div class='wide'><table><tr><th>Request</th><th>What happened</th><th>Server</th><th>When</th></tr>${rows(all, saved)}</table></div>"
+}
+
+fn home(app: str) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
+    let all = recordings()
+    let saved = all.filter({ e => e.saved }).len()
+    let fresh = all.len() - saved
+    let first = if fresh == 0 { html"<p class='good'>Nothing has crashed or failed.</p>" } else { table(all, false) }
+    let second = if saved == 0 { html"<p>None yet. Open a recording and save it, and it's checked from then on.</p>" } else { table(all, true) }
+    let run = if saved == 0 || app.len() == 0 { html"" } else { button("/test", "Run saved tests", "") }
+    let hint = if app.len() > 0 { html"" } else { html"<p class='soft'>To replay from here, start the dashboard with your built app: blackbox serve --app ./app</p>" }
+    html"<h1>New problems</h1>${first}<h2>Saved tests</h2>${second}${run}${hint}"
+}
+
+fn details(e: Entry, app: str, result: html.Html) -> html.Html needs { std.sys.Clock } {
+    let steps = html.Buffer.new()
+    for s in steps_of(e.crash) { steps.html(html"<tr><td>${s.kind}</td><td>${s.text}</td></tr>") }
+    let replay = if app.len() == 0 { html"" } else { button("/r/${e.id}/replay", "Replay it", "") }
+    let save = if e.saved { html"" } else { button("/r/${e.id}/keep", "Save as a test", "quiet") }
+    let ending = if e.crash.status == 0 { "Then it crashed." } else { "Then it answered ${e.crash.status}." }
+    let hidden = if e.crash.hidden == 0 { html"" } else { html"<p class='soft'>${e.crash.hidden} secrets were hidden.</p>" }
+    html"<h1>${first_line(e.crash.request)}</h1><p><span class='bad'>${what(e.crash)}</span> on ${e.from}, ${ago(e.at)}</p>${replay}${save}${button("/r/${e.id}/delete", "Delete", "quiet")}${result}<h2>The request</h2><pre>${readable(e.crash.request)}</pre>${hidden}<h2>What it received</h2><div class='wide'><table><tr><th>Kind</th><th>Value</th></tr>${steps.finish()}</table></div><p class='bad'>${ending}</p>"
+}
+
+fn tests_page(app: str) -> html.Html needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let b = html.Buffer.new()
+    let (good, total): (u64, u64) = (0, 0)
+    for e in recordings() {
+        if !e.saved || app.len() == 0 { continue }
+        let r = replay_one(app, e.path)
+        total += 1
+        if r.code == 0 { good += 1 }
+        b.html(html"<tr><td><a href='/r/${e.id}'>${e.path}</a></td><td class='${tone(r.code)}'>${verdict(r)}</td></tr>")
+    }
+    html"<h1>$good of $total saved bugs are still fixed</h1><div class='wide'><table><tr><th>Test</th><th>Result</th></tr>${b.finish()}</table></div>"
+}
+
+fn readable(b: [u8]) -> str {
+    let n = std.num.min(b.len(), 20_000)
+    let clean = Vec.with_capacity<u8>(n)
+    for i in 0..n { if b[i] != '\r' { clean.push(if b[i] < 32 && b[i] != '\n' { '.' } else { b[i] }) } }
+    std.text.from_utf8_lossy(clean)
+}
+
+/// Letters, digits, dots and dashes only, so a name can't leave its folder.
+fn safe_name(s: str) -> str {
+    let v = Vec.new<u8>()
+    for b in std.bytes.of_str(s) {
+        if v.len() == 120 { break }
+        let fine = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || (b == '.' && v.len() > 0)
+        v.push(if fine { b } else { '-' })
+    }
+    std.text.from_utf8_lossy(v)
+}
+
+fn receive(from: str, name: str, body: [u8]) -> http.Response needs { std.sys.Fs } {
+    if blackbox.Crash.read(body) is .None { return http.Response.text(400, "not a crashed or failed request\n") }
+    let folder = "$RECEIVED/${safe_name(from)}"
+    let to = "$folder/${safe_name(name)}"
+    if from.len() == 0 || !to.contains(".box") { return http.Response.text(400, "bad name\n") }
+    if std.sys.Fs.exists(to) ?? false { return http.Response.text(200, "already here\n") }
+    if (std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>()).len() >= MOST_RECEIVED { return http.Response.text(507, "too many recordings from this server: delete some first\n") }
+    let copy = Vec.with_capacity<u8>(body.len())
+    copy.push_bytes(body)
+    try { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.write_atomic(to, copy)?; http.Response.text(201, "saved\n") } catch { _ => http.Response.text(500, "couldn't save it\n") }
+}
+
+/// `blackbox send URL [FILE...]`: sends crashes and failures to a dashboard. Safe to run every minute:
+/// the dashboard ignores what it already has.
+fn send(url: str, files: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } {
+    let password = std.sys.Env.var("BLACKBOX_PASSWORD") ?? ""
+    let from = safe_name(std.sys.Env.var("BLACKBOX_SERVER") ?? "server")
+    let login = std.enc.base64_str(std.bytes.of_str("blackbox:$password"), .Standard)
+    let base: str = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
+    let code: u8 = 0
+    for f in files {
+        let d = std.sys.Fs.read(f) ?? Vec.new<u8>()
+        // The live files are still being written to.
+        if !(f.contains(".crash-") || f.contains(".fail-")) || blackbox.Crash.read(d) is .None { continue }
+        let (_, name) = blackbox.split_path(f)
+        try {
+            let req = http.ClientRequest.post("$base/send/$from/${safe_name(name)}").with_header("Authorization", "Basic $login")?.with_bytes_body(d.clone())
+            let r = http.Client.execute(req)?
+            out("$f: ${r.status}\n")
+            if r.status >= 300 { code = 1 }
+        } catch { _ => { out("$f: couldn't reach the dashboard\n"); code = 1 } }
+    }
+    code
+}
