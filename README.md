@@ -30,6 +30,7 @@ You need [Blood](https://github.com/anomalyco/blood) 0.0.25.
 ```
 git clone https://github.com/Ash20pk/blood-blackbox
 cd blood-blackbox
+blood pkg fetch
 mkdir -p bin && blood build blackbox_cli.main --release -o bin/blackbox
 ```
 

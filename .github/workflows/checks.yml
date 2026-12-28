@@ -15,7 +15,7 @@ jobs:
     runs-on: ${{ matrix.on }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Blood
         run: |
           curl -sSfLo blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-${{ matrix.blood }}.tar.gz
@@ -24,6 +24,7 @@ jobs:
           echo "$(realpath ../blood)" >> "$GITHUB_PATH"
           echo "BLOOD_TOOLCHAIN=local" >> "$GITHUB_ENV"
       - run: sudo apt-get update -q && sudo apt-get install -qy apache2-utils
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - name: Build
