@@ -146,10 +146,12 @@ pub fn asked() -> str needs { std.sys.Env } {
 pub const REAL_START: str = "real-start:"
 
 /// What recording needs, with no lock to wait for.
-struct Desk { map: std.SharedRwHandle, room: u64, hide: Hide, replay: bool }
+struct Desk { name: str, map: std.SharedRwHandle, room: u64, hide: Hide, replay: bool }
 
 /// The open file, or the crash being replayed and how far it has got.
 linear struct Opened {
+    /// This worker's own file.
+    name: str
     map: std.SharedReadWriteMap
     fd: Option<std.os.Fd>
     room: u64
@@ -163,13 +165,13 @@ fn desk_locked(path: str, room: u64, hide: Hide, asked: str) -> std.sync.Mutex<O
 }
 
 fn desk_of(m: std.sync.Mutex<Opened>) -> Desk {
-    std.sync.Mutex.with<Opened, Desk>(m) { mut o => Desk { map: o.map.handle(), room: o.room, hide: o.hide.clone(), replay: o.crash is .Some } }
+    std.sync.Mutex.with<Opened, Desk>(m) { mut o => Desk { name: o.name.clone(), map: o.map.handle(), room: o.room, hide: o.hide.clone(), replay: o.crash is .Some } }
 }
 
 fn crash_of(m: std.sync.Mutex<Opened>) -> Option<Crash> { std.sync.Mutex.with<Opened, Option<Crash>>(m) { mut o => o.crash.clone() } }
 
 fn desk_close(move m: std.sync.Mutex<Opened>) needs { std.sys.Fs } {
-    let Opened { map, fd, room: _, hide: _, crash: _, reel: _ } = std.sync.Mutex.into_inner<Opened>(move m)
+    let Opened { name: _, map, fd, room: _, hide: _, crash: _, reel: _ } = std.sync.Mutex.into_inner<Opened>(move m)
     map.close() ?? ()
     if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) }
 }
@@ -183,7 +185,7 @@ fn desk_open(path: str, room: u64, hide: Hide, asked: str) -> Opened needs { std
         if crash is .None { stop(2, "no crashed or failed request in $asked") }
         let fd = only_one(asked)
         std.sys.Stdio.eprintln(SAYS_START)
-        return Opened { map: std.SharedReadWriteMap.empty(), fd: move fd, room: 0, hide: hide.clone(), reel: Reel { real_start: real, ..Reel.of(crash) }, crash }
+        return Opened { name: asked.clone(), map: std.SharedReadWriteMap.empty(), fd: move fd, room: 0, hide: hide.clone(), reel: Reel { real_start: real, ..Reel.of(crash) }, crash }
     }
     for n in 1..MOST_WORKERS + 1 {
         let name = if n == 1 { path.clone() } else { "$path.$n" }
@@ -192,9 +194,9 @@ fn desk_open(path: str, room: u64, hide: Hide, asked: str) -> Opened needs { std
             e => { std.sys.Stdio.eprintln("blackbox: not recording: $e"); break }
         }
         let (map, fd) = move got
-        return Opened { map: move map, fd: .Some(move fd), room: size, hide: hide.clone(), crash: .None, reel: Reel.of(.None) }
+        return Opened { name, map: move map, fd: .Some(move fd), room: size, hide: hide.clone(), crash: .None, reel: Reel.of(.None) }
     }
-    Opened { map: std.SharedReadWriteMap.empty(), fd: .None, room: 0, hide: hide.clone(), crash: .None, reel: Reel.of(.None) }
+    Opened { name: "", map: std.SharedReadWriteMap.empty(), fd: .None, room: 0, hide: hide.clone(), crash: .None, reel: Reel.of(.None) }
 }
 
 /// With several workers, one replays and the others wait here until it ends the program.
@@ -217,6 +219,7 @@ fn claim(name: str, size: u64) -> (std.SharedReadWriteMap, std.os.Fd) needs { st
     // The lock is held from here on, so nobody else can touch the old crash while it is copied.
     let old = std.sys.Fs.read(name)?
     if interrupted(old) { keep(name, old)? }
+    sweep(name)
     std.sys.Fs.truncate(fd, 0)?
     std.sys.Fs.truncate(fd, size)?
     let map = std.sys.mmap_shm_rw_fd(fd)?
@@ -228,6 +231,19 @@ fn claim(name: str, size: u64) -> (std.SharedReadWriteMap, std.os.Fd) needs { st
         p.release()
     }
     (move map, move fd)
+}
+
+/// Where a failure is written before it gets its name. One for each worker, and its lock guards it.
+fn part(name: str) -> str { "$name.part" }
+
+/// A program killed while it saved a failure leaves half a file. Versions before 0.4 left theirs under
+/// hidden names, and those hold private data too.
+fn sweep(name: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(part(name)) ?? ()
+    let (folder, base) = split_path(name)
+    for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() {
+        if e.name.starts_with(".$base.fail-") && e.name.contains(".blood-tmp-") { std.sys.Fs.remove(std.path.join(folder, e.name)) ?? () }
+    }
 }
 
 /// Copies an interrupted recording to a file of its own and removes the oldest copies over the limit.
@@ -293,12 +309,12 @@ fn desk_end(d: Desk, path: str, status: u16) needs { std.sys.Fs, std.sys.Stdio }
         let _ = p.store_u64_le(H_STATE, 0)
         p.release()
     }
-    if failed.len() > 0 { keep_failure(path, failed, status) }
+    if failed.len() > 0 { keep_failure(path, part(d.name), failed, status) }
 }
 
 /// Keeps the first request of each kind that failed: `path.fail-500-GET-buy-N`. A busy server that
 /// fails all the time therefore writes one file, not thousands.
-fn keep_failure(path: str, d: [u8], status: u16) needs { std.sys.Fs, std.sys.Stdio } {
+fn keep_failure(path: str, first: str, d: [u8], status: u16) needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(c) = Crash.read(d) else { return }
     let to = "$path.fail-$status-${route_name(c.request)}"
     if std.sys.Fs.exists(to) ?? true { return }
@@ -309,7 +325,8 @@ fn keep_failure(path: str, d: [u8], status: u16) needs { std.sys.Fs, std.sys.Std
     let copy = Vec.with_capacity<u8>(d.len())
     copy.push_bytes(d)
     try {
-        std.sys.Fs.write_atomic(to, copy)?
+        std.sys.Fs.write(first, copy)?
+        std.sys.Fs.rename(first, to)?
         std.sys.Stdio.eprintln("blackbox: a request was answered with $status, recorded in $to")
     } catch { e => std.sys.Stdio.eprintln("blackbox: couldn't keep a failed request: $e") }
 }

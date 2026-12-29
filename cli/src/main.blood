@@ -57,7 +57,7 @@ fn files(a: [str], from: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
     if a.len() > from {
         for i in from..a.len() { all.push(a[i].clone()) }
     } else {
-        for e in std.sys.Fs.list(".") ?? Vec.new<std.sys.DirEntry>() { if e.name.contains(".box") { all.push(e.name.clone()) } }
+        for e in std.sys.Fs.list(".") ?? Vec.new<std.sys.DirEntry>() { if e.name.contains(".box") && !unfinished(e.name) { all.push(e.name.clone()) } }
         all.sort()
     }
     let good = Vec.new<str>()
@@ -67,6 +67,9 @@ fn files(a: [str], from: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
     if good.len() == 0 { std.sys.Stdio.eprintln("blackbox: no recordings found") }
     good
 }
+
+/// Half a recording, left by a program that was killed while it saved one.
+fn unfinished(name: str) -> bool { name.ends_with(".part") || name.contains(".blood-tmp-") }
 
 fn out(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(s) ?? () }
 

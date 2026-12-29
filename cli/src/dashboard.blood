@@ -132,7 +132,7 @@ fn recordings() -> Vec<Entry> needs { std.sys.Fs } {
 
 fn look_in(folder: str, from: str, saved: bool, mut all: Vec<Entry>) needs { std.sys.Fs } {
     for f in std.sys.Fs.list(if folder.len() == 0 { "." } else { folder }) ?? Vec.new<std.sys.DirEntry>() {
-        if f.kind != .File || !f.name.contains(".box") { continue }
+        if f.kind != .File || !f.name.contains(".box") || unfinished(f.name) { continue }
         let path = "$folder${f.name}"
         let .Some(crash) = blackbox.Crash.read(std.sys.Fs.read(path) ?? Vec.new<u8>()) else { continue }
         let at = try { std.sys.Fs.stat(path)?.modified.ns } catch { _ => 0i64 }

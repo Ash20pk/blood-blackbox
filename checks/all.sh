@@ -40,6 +40,12 @@ for i in 1 2 3; do
   [ "$N" = 4 ] || { "$X" list; for f in shop.box.*-*; do "$X" show "$f"; done; cat shop.log; }
 done
 
+# What a program leaves when it is killed while it saves a failure: this version, then older ones.
+fresh; cp "$E/crash.box" shop.box.part; cp "$E/crash.box" .shop.box.fail-500-GET-price-N.blood-tmp-7-7
+ok 0 "$("$X" list 2>/dev/null | grep -c requests)" "half-saved failures aren't listed"
+"$A" 8124 1 > shop.log 2>&1 & P=$!; up 8124; kill $P; wait $P 2>/dev/null
+ok 0 "$(ls -A | grep -c '\.part$\|blood-tmp')" "and the next start clears them"
+
 fresh; mkdir sender; cp "$E/crash.box" sender/shop.box.crash-1
 BLACKBOX_PASSWORD=only-for-this-check "$X" serve --port 4611 > dashboard.log 2>&1 & P=$!; up 4611
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
