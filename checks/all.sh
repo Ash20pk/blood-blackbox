@@ -55,6 +55,27 @@ ok 200 "$(code -u a:only-for-this-check localhost:4611/)" "and opens with it"
 ok 403 "$(code -u a:only-for-this-check -X POST -H 'Origin: http://evil.example' localhost:4611/test)" "other websites are turned away"
 (cd sender && BLACKBOX_SERVER=../up BLACKBOX_PASSWORD=only-for-this-check "$X" send http://localhost:4611 > /dev/null); ok 0 $? "send works"
 ok 1 "$(find received -name '*.box*' | wc -l | tr -d ' ')" "and lands in its own folder"
-kill $P; wait $P 2>/dev/null; rm -rf "$W"
+kill $P; wait $P 2>/dev/null
+
+# Logins: what each role may do, and that a removed one is out at once.
+mkdir team; cd team; cp "$E/crash.box" app.box.crash-1
+word() { "$X" user add "$@" | sed -n 's/^Password: //p'; }
+V=$(word vera view); D=$(word dan edit); O=$(word olga admin); T=$(word tokyo-1 send)
+BLACKBOX_PASSWORD=only-for-this-check "$X" serve --port 4611 > dashboard.log 2>&1 & P=$!; up 4611
+R=$(curl -s -u "vera:$V" localhost:4611/ | grep -o '/r/[0-9]*' | head -1); H=http://localhost:4611
+may() { local want=$1 who=$2; shift 2; ok "$want" "$(code -u "$who" "$@")" "${who%%:*}: $(echo "$*" | sed 's/--data-binary [^ ]* //; s#http://localhost:4611##; s/-X //') gives $want"; }
+may 401 "everyone:only-for-this-check" $H/; may 401 "vera:$D" $H/; may 401 "vera:" $H/; may 401 "Vera:$V" $H/
+may 200 "vera:$V" $H$R; may 403 "vera:$V" -X POST $H$R/delete; may 403 "vera:$V" -X POST $H$R/replay; may 403 "vera:$V" -X POST $H/test; may 403 "vera:$V" $H/activity
+may 403 "vera:$V" -X POST --data-binary "@$E/crash.box" $H/send/vera/a.box.crash-9
+may 403 "tokyo-1:$T" $H/; may 403 "tokyo-1:$T" $H$R; may 403 "tokyo-1:$T" -X POST $H$R/delete
+may 403 "tokyo-1:$T" -X POST --data-binary "@$E/crash.box" $H/send/osaka-1/a.box.crash-9; may 201 "tokyo-1:$T" -X POST --data-binary "@$E/crash.box" $H/send/tokyo-1/a.box.crash-9
+may 200 "dan:$D" -X POST $H$R/replay; may 403 "dan:$D" $H/activity; may 303 "dan:$D" -X POST $H$R/delete; may 200 "olga:$O" $H/activity
+ok 0 "$(cat blackbox.users blackbox.activity | grep -cE "$V|$D|$O|$T")" "no password is stored"
+ok 1 "$(curl -s -u "olga:$O" $H/activity | grep -c 'deleted app.box.crash-1</td><td>dan')" "the activity page says who deleted what"
+ok "" "$(find . -type f \( -name 'blackbox.*' \) -perm -004)" "other users can't read the logins"
+"$X" user remove vera > /dev/null; may 401 "vera:$V" $H/
+for u in dan olga tokyo-1; do "$X" user remove $u > /dev/null; done; may 401 "everyone:only-for-this-check" $H/; may 401 ":" $H/
+echo "olga admin" > blackbox.users; may 500 "olga:$O" $H/
+cd ..; kill $P; wait $P 2>/dev/null; rm -rf "$W"
 [ $bad = 0 ] && echo "All good." || echo "Something is wrong."
 exit $bad

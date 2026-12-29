@@ -12,6 +12,7 @@ const HELP: str = "blackbox: replay crashed and failed requests of a Blood web s
                                   (for both: --real-start lets the app use its real database
                                   and the web while it starts. Off, because that can change data)
   blackbox serve                  the dashboard (--app ./app, --port 4600, --public)
+  blackbox user add NAME [ROLE]   a login for the dashboard (also: remove, list)
   blackbox send URL [FILE...]     send crashes and failures to a dashboard
   blackbox help                   this text
 
@@ -42,6 +43,7 @@ pub fn main() -> u8 {
                 test_all(a[1], real)
             }
             "serve" => serve(a[1..a.len()])
+            "user" => user(a[1..a.len()])
             "send" => {
                 if a.len() < 2 { out("blackbox send needs the dashboard's address: blackbox send https://blackbox.example.com\n"); return 2 }
                 provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { send(a[1], files(a, 2)) }

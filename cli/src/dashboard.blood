@@ -42,11 +42,13 @@ fn serve(args: [str]) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, st
         i += 1
     }
     let password = std.sys.Env.var("BLACKBOX_PASSWORD") ?? ""
-    if open && password.len() < 12 {
-        out("blackbox: recordings can hold customer data, so --public needs a password of 12 characters or more in BLACKBOX_PASSWORD\n")
+    let logins = std.sys.Fs.exists(USERS) ?? true
+    if open && !logins && password.len() < 12 {
+        out("blackbox: recordings can hold customer data, so --public needs logins: blackbox user add NAME. Or one password for everyone, 12 characters or more, in BLACKBOX_PASSWORD.\n")
         return 2
     }
     out("Dashboard: http://localhost:$port\n")
+    if logins && password.len() > 0 { out("There are logins in $USERS, so BLACKBOX_PASSWORD isn't used.\n") }
     if open { out("Other machines can reach it. Put it behind HTTPS: the password travels with every request.\n") }
     provide { Dashboard(app, password) } {
         let config = http.Config { max_body: 4 * 1_048_576 }
@@ -65,50 +67,93 @@ layer Dashboard(app: str, password: str): http.App needs { std.sys.Fs, std.sys.E
         b.add(.Post, "/r/{id}/delete", 6)?
         b.add(.Post, "/test", 7)?
         b.add(.Post, "/send/{from}/{name}", 8)?
+        b.add(.Get, "/activity", 9)?
     }
     fn handle(mut req: http.Request) -> http.Response {
-        if refused(req, password) is .Some(no) { return no }
+        let who = match visitor(req, password) { .Ok(u) => u.clone(), .Err(no) => { return no } }
         if http.unmatched_response(req) is .Some(no) { return no }
-        if req.route_id == 1 { return page(200, "Blackbox", home(app)) }
+        if !allowed(who, req.route_id, req.param(0) ?? "") { return http.Response.text(403, "Your login (${role_word(who.role)}) can't do that.\n") }
+        if req.route_id == 1 { return page(200, "Blackbox", home(app, who)) }
+        if req.route_id == 9 { return page(200, "Activity", activity()) }
         if req.route_id == 2 { return http.Response { status: 200, content_type: "text/css; charset=utf-8", headers: "", body: .Text(STYLE.clone()) } }
-        if req.route_id == 7 { return page(200, "Saved tests", tests_page(app)) }
+        if req.route_id == 7 { note_activity(who.name, "ran the saved tests"); return page(200, "Saved tests", tests_page(app)) }
         if req.route_id == 8 { return receive(req.param(0) ?? "", req.param(1) ?? "", req.body_bytes()) }
         let id = req.param(0) ?? ""
         let all = recordings()
         let found = all.find({ e => e.id == id })
         let .Some(e) = found else { return page(404, "Not found", html"<h1>That recording isn't here any more</h1><p><a href='/'>Back to the list</a></p>") }
         match req.route_id {
-            3 => page(200, e.path, details(e, app, html""))
+            3 => { note_activity(who.name, "opened ${e.path}"); page(200, e.path, details(e, app, who, html"")) }
             4 => {
+                note_activity(who.name, "replayed ${e.path}")
                 let r = replay_one(app, e.path, false)
-                page(200, e.path, details(e, app, html"<h2 class='${tone(r.code)}'>${verdict(r)}</h2><pre>${r.said}</pre>"))
+                page(200, e.path, details(e, app, who, html"<h2 class='${tone(r.code)}'>${verdict(r)}</h2><pre>${r.said}</pre>"))
             }
-            5 => { let _ = keep(e.path, ""); home_again() }
-            _ => { std.sys.Fs.remove(e.path) ?? (); home_again() }
+            5 => { note_activity(who.name, "saved ${e.path} as a test"); let _ = keep(e.path, ""); home_again() }
+            _ => { note_activity(who.name, "deleted ${e.path}"); std.sys.Fs.remove(e.path) ?? (); home_again() }
         }
     }
 }
 
-/// Turns away visitors without the password, other websites, and names that only pretend to be this machine.
-fn refused(req: http.Request, password: str) -> Option<http.Response> {
+/// What each role may do. A server may only send, and only under its own name.
+fn allowed(who: User, route: u32, from: str) -> bool {
+    if route == 8 { return match who.role { .Send => from == who.name, .View => false, _ => true } }
+    match who.role {
+        .Send => false
+        .View => route <= 3
+        .Edit => route != 9
+        .Admin => true
+    }
+}
+
+/// Who is asking, or the answer that turns them away: no login, another website, or a name that only
+/// pretends to be this machine.
+fn visitor(req: http.Request, password: str) -> Result<User, http.Response> needs { std.sys.Fs } {
     let host = req.header("host") ?? ""
-    if password.len() > 0 {
+    let .Some(all) = users() else { return .Err(http.Response.text(500, "The dashboard's logins can't be read, so nobody gets in.\n")) }
+    let logins = std.sys.Fs.exists(USERS) ?? true
+    let who = User { name: "everyone", role: .Admin, hash: "" }
+    if logins || password.len() > 0 {
         let given = req.header("authorization") ?? ""
         let sent = if given.starts_with("Basic ") { std.enc.base64_decode_vec(std.bytes.of_str(given[6..given.len()]), .Standard) ?? Vec.new<u8>() } else { Vec.new<u8>() }
         let text = std.text.from_utf8_lossy(sent)
         let colon = text.find(":") ?? text.len()
-        let word = if colon < text.len() { text[colon + 1..text.len()] } else { "" }
-        if !std.crypto.ct_eq(std.bytes.of_str(word), std.bytes.of_str(password)) {
-            return .Some(http.Response.text(401, "Any name, and the password in BLACKBOX_PASSWORD.\n").with_header("WWW-Authenticate", "Basic realm=\"blackbox\""))
+        let name: str = text[0..colon].clone()
+        let word: str = if colon < text.len() { text[colon + 1..text.len()].clone() } else { "" }
+        let fine = if logins { if known(all, name, word) is .Some(u) { who = u; true } else { false } } else { std.crypto.ct_eq(std.bytes.of_str(word), std.bytes.of_str(password)) }
+        if !fine {
+            return .Err(http.Response.text(401, if logins { "Your name and password. Someone with access to the server can make them: blackbox user add NAME\n" } else { "Any name, and the password in BLACKBOX_PASSWORD.\n" }).with_header("WWW-Authenticate", "Basic realm=\"blackbox\""))
         }
     } else {
         let name = host[0..host.find(":") ?? host.len()]
-        if name != "localhost" && name != "127.0.0.1" { return .Some(http.Response.text(403, "Open this as localhost.\n")) }
+        if name != "localhost" && name != "127.0.0.1" { return .Err(http.Response.text(403, "Open this as localhost.\n")) }
     }
     if req.header("origin") is .Some(o) {
-        if o != "http://$host" && o != "https://$host" { return .Some(http.Response.text(403, "That came from another website.\n")) }
+        if o != "http://$host" && o != "https://$host" { return .Err(http.Response.text(403, "That came from another website.\n")) }
     }
-    .None
+    .Ok(who)
+}
+
+fn can_edit(who: User) -> bool { who.role is .Edit || who.role is .Admin }
+
+/// The newest first.
+fn activity() -> html.Html needs { std.sys.Fs, std.sys.Clock } {
+    let lines = Vec.new<str>()
+    for l in (std.sys.Fs.read_text(ACTIVITY) ?? "").split("\n") { if l.len() > 0 { lines.push(l.clone()) } }
+    let b = html.Buffer.new()
+    let first = if lines.len() > 500 { lines.len() - 500 } else { 0u64 }
+    let i = lines.len()
+    while i > first {
+        i -= 1
+        let l = lines[i].clone()
+        let one = l.find(" ") ?? l.len()
+        let at = std.num.parse_i64(l[0..one]) ?? 0i64
+        let rest: str = l[std.num.min(one + 1, l.len())..l.len()].clone()
+        let two = rest.find(" ") ?? rest.len()
+        b.html(html"<tr><td>${rest[std.num.min(two + 1, rest.len())..rest.len()].clone()}</td><td>${rest[0..two].clone()}</td><td>${ago(at * 1_000_000_000)}</td></tr>")
+    }
+    if lines.len() == 0 { return html"<h1>Activity</h1><p>Nobody has opened a recording yet.</p>" }
+    html"<h1>Activity</h1><div class='wide'><table><tr><th>What</th><th>Who</th><th>When</th></tr>${b.finish()}</table></div>"
 }
 
 fn page(status: u16, title: str, body: html.Html) -> http.Response {
@@ -178,25 +223,27 @@ fn table(all: [Entry], saved: bool) -> html.Html needs { std.sys.Clock } {
     html"<div class='wide'><table><tr><th>Request</th><th>What happened</th><th>Server</th><th>When</th></tr>${rows(all, saved)}</table></div>"
 }
 
-fn home(app: str) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
+fn home(app: str, who: User) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
     let all = recordings()
     let saved = all.filter({ e => e.saved }).len()
     let fresh = all.len() - saved
     let first = if fresh == 0 { html"<p class='good'>Nothing has crashed or failed.</p>" } else { table(all, false) }
     let second = if saved == 0 { html"<p>None yet. Open a recording and save it, and it's checked from then on.</p>" } else { table(all, true) }
-    let run = if saved == 0 || app.len() == 0 { html"" } else { button("/test", "Run saved tests", "") }
-    let hint = if app.len() > 0 { html"" } else { html"<p class='soft'>To replay from here, start the dashboard with your built app: blackbox serve --app ./app</p>" }
-    html"<h1>New problems</h1>${first}<h2>Saved tests</h2>${second}${run}${hint}"
+    let run = if saved == 0 || app.len() == 0 || !can_edit(who) { html"" } else { button("/test", "Run saved tests", "") }
+    let hint = if app.len() > 0 || !can_edit(who) { html"" } else { html"<p class='soft'>To replay from here, start the dashboard with your built app: blackbox serve --app ./app</p>" }
+    let more = if who.role is .Admin { html"<p class='soft'><a href='/activity'>Who did what</a></p>" } else { html"" }
+    html"<h1>New problems</h1>${first}<h2>Saved tests</h2>${second}${run}${hint}${more}"
 }
 
-fn details(e: Entry, app: str, result: html.Html) -> html.Html needs { std.sys.Clock } {
+fn details(e: Entry, app: str, who: User, result: html.Html) -> html.Html needs { std.sys.Clock } {
     let steps = html.Buffer.new()
     for s in steps_of(e.crash) { steps.html(html"<tr><td>${s.kind}</td><td>${s.text}</td></tr>") }
-    let replay = if app.len() == 0 { html"" } else { button("/r/${e.id}/replay", "Replay it", "") }
-    let save = if e.saved { html"" } else { button("/r/${e.id}/keep", "Save as a test", "quiet") }
+    let replay = if app.len() == 0 || !can_edit(who) { html"" } else { button("/r/${e.id}/replay", "Replay it", "") }
+    let save = if e.saved || !can_edit(who) { html"" } else { button("/r/${e.id}/keep", "Save as a test", "quiet") }
+    let drop = if can_edit(who) { button("/r/${e.id}/delete", "Delete", "quiet") } else { html"" }
     let ending = if e.crash.status == 0 { "Then it crashed." } else { "Then it answered ${e.crash.status}." }
     let hidden = if e.crash.hidden == 0 { html"" } else { html"<p class='soft'>${e.crash.hidden} secrets were hidden.</p>" }
-    html"<h1>${first_line(e.crash.request)}</h1><p><span class='bad'>${what(e.crash)}</span> on ${e.from}, ${ago(e.at)}</p>${replay}${save}${button("/r/${e.id}/delete", "Delete", "quiet")}${result}<h2>The request</h2><pre>${readable(e.crash.request)}</pre>${hidden}<h2>What it received</h2><div class='wide'><table><tr><th>Kind</th><th>Value</th></tr>${steps.finish()}</table></div><p class='bad'>${ending}</p>"
+    html"<h1>${first_line(e.crash.request)}</h1><p><span class='bad'>${what(e.crash)}</span> on ${e.from}, ${ago(e.at)}</p>${replay}${save}${drop}${result}<h2>The request</h2><pre>${readable(e.crash.request)}</pre>${hidden}<h2>What it received</h2><div class='wide'><table><tr><th>Kind</th><th>Value</th></tr>${steps.finish()}</table></div><p class='bad'>${ending}</p>"
 }
 
 fn tests_page(app: str) -> html.Html needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -247,7 +294,7 @@ fn receive(from: str, name: str, body: [u8]) -> http.Response needs { std.sys.Fs
 fn send(url: str, files: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.Client } {
     let password = std.sys.Env.var("BLACKBOX_PASSWORD") ?? ""
     let from = safe_name(std.sys.Env.var("BLACKBOX_SERVER") ?? "server")
-    let login = std.enc.base64_str(std.bytes.of_str("blackbox:$password"), .Standard)
+    let login = std.enc.base64_str(std.bytes.of_str("$from:$password"), .Standard)
     let base: str = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
     let code: u8 = 0
     for f in files {

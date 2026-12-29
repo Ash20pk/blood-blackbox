@@ -239,6 +239,17 @@ fn part(name: str) -> str { "$name.part" }
 /// Recordings can hold customer data, so only the user the app runs as can read them.
 const PRIVATE: u32 = 0o600
 
+/// Replaces a file that only the user this program runs as may read.
+pub fn write_private(to: str, d: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { write_named(part(to), to, d)? }
+
+/// Adds to the end of such a file.
+pub fn append_private(to: str, d: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), std.sys.OpenHow.Append, PRIVATE)?
+    let r = try std.sys.Fs.write_all(fd, d)
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
 /// Writes `first`, then gives it its real name, so a file under that name is always whole.
 fn write_named(first: str, to: str, d: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.remove(first) ?? ()
