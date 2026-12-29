@@ -5,6 +5,12 @@
 
 `checks/all.sh` checks built programs from the outside. `checks/add.sh` puts Blackbox into the two apps in `checks/apps` with `blackbox add`, breaks them, and replays the breakage. GitHub Actions runs both on Linux for every push.
 
+Checked 2026-12-29 for 0.4.0 with Blood 0.0.25:
+- 13 of 13 tests and 73 of 73 outside checks on Linux x86-64 and arm64. `blackbox add` ran on Linux for the first time.
+- On macOS with a live Postgres 17: an app that writes a row each time it starts. Two replays with 0.3.0 added two rows. With 0.4.0 the data was identical afterwards, in three layouts of the app.
+- 120 kills at random moments while a failure was being saved: nothing left behind. 0.3.0 left hidden files. One Linux run of 0.3.0 found 5 recordings where 4 were expected; this may be why, but it wasn't proven.
+- Cost: 17.7 to 19.8 µs of CPU for a request with one Postgres query, 6 runs each.
+
 Checked 2026-12-29 for 0.3.0 (databases) with Blood 0.0.25 on macOS and a temporary Postgres 17:
 - 12 of 12 tests, 23 of 23 outside checks. The database test uses a made-up database, so CI needs no Postgres. CI has not run on this version yet.
 - A test app of ours, wrapped by `blackbox add`: 8 requests answered the same with and without the box. A crash and a failed transaction replayed with the database off, came back as saved bugs, and passed with the fix.

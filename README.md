@@ -171,7 +171,7 @@ About 1 to 3 µs of CPU per request. Apple silicon Mac, Blood 0.0.25, 4 workers,
 | Refill (1 recorded answer) | 12.0 µs | 13.3 µs |
 | Payment turned away at login | 12.4 µs | 14.6 µs |
 
-A request with one Postgres query on the same machine went from 18.0 µs to 20.6 µs (1 worker, 8 connections, median of 6 runs).
+A request with one Postgres query on the same machine went from 17.7 µs to 19.8 µs (1 worker, 8 connections, median of 6 runs).
 
 Single runs vary by a few µs. The file is 1 MB for each worker and doesn't grow.
 
