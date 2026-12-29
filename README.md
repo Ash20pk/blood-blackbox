@@ -45,7 +45,7 @@ blackbox add
 
 It finds where your app is served, wraps it, tags the services that hold your data, and asks the compiler whether the app still builds. If it doesn't, every file goes back to how it was. It prints each line it changed and anything it couldn't record. `blackbox add --dry-run` shows all that and changes nothing.
 
-It works with apps started by `http.serve`, `serve_with`, `serve_on` and `serve_on_signals`. Apps built on `http.Exchange` or `http.Handler` aren't supported yet, and it says so.
+It works with apps started by `http.serve`, `serve_with`, `serve_on`, `serve_on_signals`, `serve_exchange` and `serve_exchange_on`. Apps built on `http.Handler` aren't supported yet, and it says so.
 
 ### By hand
 
@@ -65,7 +65,7 @@ provide { std.sys.Host, Stock.Memory(shelf) } {
 - `blackbox.Rec.Clock`, `.Random`, `.Files` and `.Web` record the time, random numbers, files and calls to other servers. List the ones your app asks for.
 - `Stock.Rec` comes from `@derive(blackbox.Record)` above `service Stock`. Its types need `@derive(std.Json)`.
 - `blackbox_sql.Rec.Db` records your database, see below.
-- The app goes after those, and `blackbox.Requests` goes last.
+- The app goes after those, and `blackbox.Requests` goes last. For an app of `http.Exchange` it is `blackbox.ExchangeRequests`, with `blackbox.replay_exchange_if_asked()`.
 - With several workers, call `blackbox.asked()` once outside `parallel_for` and pass it in. Each worker gets its own file: `shop.box`, `shop.box.2` and so on. `example/` does this.
 
 If the last run was interrupted, its recording is copied to `shop.box.crash-TIME` at the next start. The newest 20 are kept for each worker.
@@ -83,9 +83,12 @@ If your app asks for `sql.Db`, `blackbox add` also adds the `blackbox_sql` packa
   then it answered 500
 ```
 
-The recorded request never touches the database in a replay. It can be switched off, or its data can have changed since. Tested with Postgres 17. It should work with any database behind `sql.Db`, but we haven't tried others.
+The recorded request never touches the database in a replay. It can be switched off, or its data can have changed since. Tested with Postgres 17 and SQLite. It should work with any database behind `sql.Db`, but we haven't tried others.
 
-- Your start-up code still runs for real, including anything it asks the database, such as migrations. Point replays at a test database if yours does that.
+- Start-up code, such as migrations, doesn't touch the database in a replay either. What it was answered is part of the recording. A statement that is new since then gets no rows, or does nothing.
+- That needs the recorder right behind the place where the database is opened. `blackbox add` puts it there. If it can't, because the app is served from another function, it adds `blackbox_sql.Guard`: start-up isn't recorded then, and in a replay it gets no answers instead of real ones.
+- Opening the database is still real. Postgres isn't contacted before the first statement, but SQLite opens its file, and changes its `-shm` file.
+- Recordings from before 0.4 don't hold start-up answers. `blackbox replay --real-start` gets them from the real database, and changes it if your start-up code does.
 - Columns named like a secret (`password`, `api_token`) are covered, and so are quoted values in a statement that mentions one. Everything else in the rows a request reads is recorded, customer data included.
 - The values you pass in (`$1`, `$2`) aren't recorded. A replay notices when the statement changed, not when only its values did.
 - `sql.pg.Pg` (notify, `begin_with`) and connections you take from the pool yourself aren't recorded.
@@ -110,7 +113,7 @@ blackbox serve --app ./shop
 
 It lists crashes, failures and saved tests at http://localhost:4600, and can replay, save and delete them. Only your machine can open it unless you ask for more.
 
-To host it for a team, run it on a server of your own. It needs a password of at least 12 characters, and HTTPS in front of it:
+To host it for a team, run it on a server of your own. It needs logins (below) or a password of at least 12 characters, and HTTPS in front of it:
 
 ```
 BLACKBOX_PASSWORD=... blackbox serve --public
@@ -122,13 +125,30 @@ Then have each app server send what it recorded, every minute or so:
 BLACKBOX_SERVER=tokyo-1 BLACKBOX_PASSWORD=... blackbox send https://blackbox.example.com
 ```
 
-Sending the same file twice is harmless. There is one password for everyone: no accounts or roles yet.
+Sending the same file twice is harmless.
+
+Give each person and each server a login of their own. Run this in the dashboard's folder:
+
+```
+blackbox user add olga admin      # prints her password, once
+blackbox user add tokyo-1 send    # a server: can only send, and only as tokyo-1
+blackbox user remove olga         # out at once
+```
+
+| Role | Can |
+|---|---|
+| `view` | look at recordings |
+| `edit` | also replay, save and delete them |
+| `admin` | also see who opened, replayed, saved and deleted what |
+| `send` | send recordings, look at nothing |
+
+Once there is a login, `BLACKBOX_PASSWORD` no longer opens the dashboard. On a server with a `send` login, set `BLACKBOX_SERVER` to its name and `BLACKBOX_PASSWORD` to its password.
 
 ## Secrets
 
 Passwords, tokens, cookies, card numbers and similar values are covered before anything is written, so they never reach the file. It goes by the name next to the value (`password`, `X-Api-Key`, `card_number`) in JSON, headers, web forms, addresses and settings files. Each character becomes `*` or `1`, so lengths stay the same.
 
-It can't recognise a secret with no name beside it, or one with an ordinary name. Names, emails and addresses of people are recorded unless you add them: `blackbox.FileWith("shop.box", blackbox.asked(), blackbox.ROOM, blackbox.Hide.also(["email", "name"]))`. Random bytes are recorded as they are, and they may include tokens your app makes. So are the parts of a database file, such as SQLite, that a request reads. Treat recordings as private.
+It can't recognise a secret with no name beside it, or one with an ordinary name. Names, emails and addresses of people are recorded unless you add them: `blackbox.FileWith("shop.box", blackbox.asked(), blackbox.ROOM, blackbox.Hide.also(["email", "name"]))`. Random bytes are recorded as they are, and they may include tokens your app makes. So are the parts of a database file, such as SQLite, that a request reads. Treat recordings as private: only the user your app runs as can read the files.
 
 A replay sees the covered values. Code that checks a password can take another path, and the replay tells you how many values were hidden.
 
@@ -161,12 +181,13 @@ Single runs vary by a few µs. The file is 1 MB for each worker and doesn't grow
 - Files mapped into memory are flagged, not recorded. A replay stops and says so.
 - Services from other packages (except `http.Client` and `sql.Db`), raw sockets, environment settings and programs your app starts aren't recorded, and a replay really uses them. `blackbox add` lists the ones it finds. Point replays at test accounts.
 - Only crashes and 5xx answers are kept. A wrong answer with a 200 isn't noticed.
-- A replay runs your start-up code for real before the recorded request, so the port must be free.
+- A replay runs your start-up code before the recorded request. Its database and web calls get their recorded answers when they go through the recorder. Files it writes are really written, and the port must be free.
+- For an `http.Exchange` app, the recording ends when `handle` answers. What a stream sends later isn't in it.
 - What a layer keeps in its own memory isn't recorded unless it sits behind a tagged service. A replay starts with it fresh.
 - A crash inside a tagged service's own code doesn't replay, because the replay swaps that service for its recorded answers.
 - A request that fills its 1 MB stops being recorded, and is flagged. Raise the size with `blackbox.FileWith`.
 - It survives the program dying, `kill -9` included. It isn't built for power loss.
-- Every change is checked on Linux (x86-64 and arm64). `blackbox add` has only been tested on macOS so far. Windows is untested.
+- Every change is checked on Linux (x86-64 and arm64). Windows is untested.
 
 ## License
 

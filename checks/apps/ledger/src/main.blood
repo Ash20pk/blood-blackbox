@@ -1,0 +1,53 @@
+namespace ledger
+
+@derive(sql.Row)
+struct Person { id: i64, name: str, password: str, credit: i64 }
+@derive(sql.Row)
+struct Total { orders: i64, cents: i64 }
+
+layer Shop: http.App needs { sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/average/{name}", 1)?
+        b.add(.Get, "/order/{name}/{cents}", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let name = req.param(0) ?? ""
+        let cents = std.num.parse_i64(req.param(1) ?? "0") ?? 0i64
+        let r = if req.route_id == 1 { try average(name) } else { try order(name, cents) }
+        match r { .Ok(n) => http.Response.text(200, "$n\n"), .Err(e) => http.Response.text(500, "failed: $e\n") }
+    }
+}
+
+/// Bug: somebody without orders makes this divide by zero.
+fn average(name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let p = sql.query_one<Person>("select id, name, password, credit from people where name = $1", [sql.text(name)])?
+    let t = sql.query_one<Total>("select count(*) as orders, coalesce(sum(cents), 0) as cents from orders where person = $1", [sql.int(p.id)])?
+    t.cents / t.orders
+}
+
+/// Bug: it answers 500 when there isn't enough credit.
+fn order(name: str, cents: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let p = sql.query_one<Person>("select id, name, password, credit from people where name = $1", [sql.text(name)])?
+    sql.tx<i64>({ mut t =>
+        let _ = sql.Db.run(.In(t.id()), .Exec, "insert into orders (person, cents) values ($1, $2)", [sql.int(p.id), sql.int(cents)], 0)?
+        let _ = sql.Db.run(.In(t.id()), .Exec, "update people set credit = credit - $1 where id = $2", [sql.int(cents), sql.int(p.id)], 0)?
+        p.credit - cents
+    })?
+}
+
+/// Writes to the database every time the app starts, so a replay that did it for real would show.
+fn prepare() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate([sql.Migration { version: 1, name: "tables", up: "create table people (id integer primary key, name text unique, password text, credit integer check (credit >= 0)); create table orders (id integer primary key, person integer, cents integer); create table starts (id integer)" }])?
+    let _ = sql.Db.run(.Auto, .Exec, "insert or ignore into people values (1, 'ann', 'planted-secret-1', 1000), (2, 'bo', 'planted-secret-2', 50)", [], 0)?
+    let _ = sql.Db.run(.Auto, .Exec, "insert into starts values (1)", [], 0)?
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide { std.sys.Host, sql.sqlite.Open("ledger.db", sql.sqlite.OpenOptions {}) } {
+        prepare()?
+        provide { Shop } {
+            http.serve(8131)?
+        }
+    }
+}

@@ -73,7 +73,7 @@ fn add(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sy
     let p = Project { root: folder.clone(), blood: std.sys.Env.var("BLOOD") ?? "blood", from, tag, sources: [], decls: [], provides: [], database: false }
     read_all(mut p, folder, 0)
     for s in p.sources {
-        if s.text.contains("blackbox.Requests") { out("Black box is already in this app, in ${s.path}.\n"); return 0 }
+        if (s.text.contains("blackbox.Requests") || s.text.contains("blackbox.ExchangeRequests")) { out("Black box is already in this app, in ${s.path}.\n"); return 0 }
     }
     for f in 0..p.sources.len() {
         for d in declarations(p.sources[f], f) { p.decls.push(d.clone()) }
@@ -169,7 +169,7 @@ fn read_all(mut p: Project, dir: str, depth: u64) needs { std.sys.Fs } {
 /// What an entry of a `provide` list has to do with the app.
 enum Role { App, Generated { service: str }, OnTop, Other }
 
-fn is_app(s: str) -> bool { s == "http.App" }
+fn is_app(s: str) -> bool { s == "http.App" || s == "http.Exchange" }
 
 fn role(p: Project, x: Provide, e: (u64, u64)) -> Role {
     let src = p.sources[x.file]
@@ -184,7 +184,7 @@ fn role(p: Project, x: Provide, e: (u64, u64)) -> Role {
         let service = name[0..name.len() - 9].clone()
         if find_decl(p.decls, "service", service, src.ns) is .Some(_) { return .Generated { service } }
     }
-    if name.starts_with("http.Call.") { return .OnTop }
+    if name.starts_with("http.Call.") || name.starts_with("http.Exchange.From") { return .OnTop }
     .Other
 }
 
@@ -203,16 +203,16 @@ fn find_sites(p: Project) -> Vec<u64> {
 }
 
 fn serves(src: Source, from: u64, to: u64) -> bool {
-    for i in from..to { if is_word(src.mask, i, "http.serve") || is_word(src.mask, i, "http.serve_with") || is_word(src.mask, i, "http.serve_on") || is_word(src.mask, i, "http.serve_on_signals") { return true } }
+    for i in from..to { if is_word(src.mask, i, "http.serve") || is_word(src.mask, i, "http.serve_with") || is_word(src.mask, i, "http.serve_on") || is_word(src.mask, i, "http.serve_on_signals") || is_word(src.mask, i, "http.serve_exchange") || is_word(src.mask, i, "http.serve_exchange_on") { return true } }
     false
 }
 
 fn no_site(p: Project) -> u8 needs { std.sys.Stdio } {
     for s in p.sources {
         for i in 0..s.mask.len() {
-            for w in ["http.serve_exchange", "http.serve_exchange_on", "http.serve_handler", "http.serve_on_signals_handler", "http.serve_on_signals_handler_plain", "http.serve_snapshots"] {
+            for w in ["http.serve_handler", "http.serve_on_signals_handler", "http.serve_on_signals_handler_plain", "http.serve_snapshots"] {
                 if is_word(s.mask, i, w) {
-                    out("blackbox add: this app starts with `$w` (${s.path}:${line_of(s, i)}).\nThe black box only works with apps served by http.serve, serve_with, serve_on or serve_on_signals so far. Nothing was changed.\n")
+                    out("blackbox add: this app starts with `$w` (${s.path}:${line_of(s, i)}).\nThe black box only works with apps served by http.serve, serve_with, serve_on, serve_on_signals or serve_exchange so far. Nothing was changed.\n")
                     return 1
                 }
             }
@@ -446,6 +446,11 @@ fn keeps_state(p: Project, d: Decl) -> bool {
     false
 }
 
+fn gives(p: Project, x: Provide, e: (u64, u64), service: str) -> bool {
+    let src = p.sources[x.file]
+    match find_decl(p.decls, "layer", entry_name(src, e), src.ns) { .Some(i) => p.decls[i].services.contains(service), .None => false }
+}
+
 /// Whether this entry of a `provide` list is where `sql.Db` comes from.
 fn opens_db(p: Project, x: Provide, e: (u64, u64)) -> bool {
     let src = p.sources[x.file]
@@ -510,8 +515,12 @@ fn site_edits(p: Project, x: Provide, found: Found, far: Option<u64>, app: str, 
         if far is .None && opens_db(p, x, x.items[k]) { opened = true; inner.push(database.clone()) }
     }
     for r in found.records { if r != database || (!opened && far is .None) { inner.push(r.clone()) } }
-    for k in 0..x.items.len() { if found.inner.contains(k) { let (a, b) = x.items[k]; inner.push(src.text[a..b].clone()) } }
-    inner.push("blackbox.Requests")
+    for k in 0..x.items.len() { if found.inner.contains(k) && !entry_name(src, x.items[k]).starts_with("http.Exchange.From") { let (a, b) = x.items[k]; inner.push(src.text[a..b].clone()) } }
+    // An app of `http.App` that is served as an `http.Exchange` is still recorded as an app.
+    let exchange = !x.items.any({ e => match role(p, x, e) { .App => gives(p, x, e, "http.App"), .Generated { .. } => true, _ => false } })
+    inner.push(if exchange { "blackbox.ExchangeRequests" } else { "blackbox.Requests" })
+    let start = if exchange { "blackbox.replay_exchange_if_asked()" } else { "blackbox.replay_if_asked()" }
+    for e in x.items { if entry_name(src, e).starts_with("http.Exchange.From") { inner.push(src.text[e.0..e.1].clone()) } }
     let pad = indent_of(src, x.at)
     let open = ""
     if far is .Some(i) {
@@ -519,7 +528,7 @@ fn site_edits(p: Project, x: Provide, found: Found, far: Option<u64>, app: str, 
         let line = "${indent_of(src, o.at)}    "
         plan.edits.push(Edit { file: o.file, at: o.body + 1, end: o.body + 1, text: "\n${line}provide { blackbox.File(\"$app.box\", blackbox.asked()) } { provide { $database } {", about: "records the database from here on, start-up included" })
         if outer.len() > 0 { open.push("provide { ${join(outer)} } {\n$pad") }
-        open.push("provide { ${join(inner)} } {\n$pad    blackbox.replay_if_asked()")
+        open.push("provide { ${join(inner)} } {\n$pad    $start")
         let next = skip_blank(src.mask, x.body + 1)
         let same_line = true
         for i in x.body + 1..next { if src.mask[i] == '\n' { same_line = false } }
@@ -530,7 +539,7 @@ fn site_edits(p: Project, x: Provide, found: Found, far: Option<u64>, app: str, 
         return
     }
     if outer.len() > 0 { open.push("provide { ${join(outer)} } {\n$pad") }
-    open.push("provide { blackbox.File(\"$app.box\", blackbox.asked()) } {\n${pad}provide { ${join(inner)} } {\n$pad    blackbox.replay_if_asked()")
+    open.push("provide { blackbox.File(\"$app.box\", blackbox.asked()) } {\n${pad}provide { ${join(inner)} } {\n$pad    $start")
     let next = skip_blank(src.mask, x.body + 1)
     let same_line = true
     for i in x.body + 1..next { if src.mask[i] == '\n' { same_line = false } }

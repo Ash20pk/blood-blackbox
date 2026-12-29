@@ -410,6 +410,25 @@ pub layer Requests: http.App needs { http.App, Box } {
     }
 }
 
+/// [[Requests]] for an app served by `http.serve_exchange`. A request ends when `handle` answers, so
+/// what a stream sends after that isn't recorded.
+pub layer ExchangeRequests: http.Exchange needs { http.Exchange, Box } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.Exchange.routes(mut b)? }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { http.Exchange.check_head(meta, req) }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        Box.begin(req.rx.view_of())
+        if body is .Spooled { .. } { not_recorded("a request body so big that it was kept on disk") }
+        let out = http.Exchange.handle(meta, mut req, body)
+        Box.end(match out { .Reply(r) => r.status, _ => 200u16 })
+        out
+    }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) { http.Exchange.on_send(meta, mut head) }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { http.Exchange.pull(meta, flight, mut out) }
+    fn pipe_chunk(meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep { http.Exchange.pipe_chunk(meta, flight, chunk, done, mut out) }
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> { http.Exchange.on_upgrade(meta, flight, move detached) }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { http.Exchange.on_close(meta, reason) }
+}
+
 /// Marks the current request as using something that can't be replayed.
 pub fn not_recorded(what: str) needs { Box } {
     if Box.replaying() { let _ = Box.take(K_UNSUPPORTED) }

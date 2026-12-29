@@ -23,7 +23,7 @@ jobs:
           mkdir ../blood && tar xzf blood.tar.gz -C ../blood && rm blood.tar.gz
           echo "$(realpath ../blood)" >> "$GITHUB_PATH"
           echo "BLOOD_TOOLCHAIN=local" >> "$GITHUB_ENV"
-      - run: sudo apt-get update -q && sudo apt-get install -qy apache2-utils
+      - run: sudo apt-get update -q && sudo apt-get install -qy apache2-utils sqlite3
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
@@ -33,3 +33,4 @@ jobs:
           blood build blackbox_cli.main --release -o bin/blackbox
           blood build shop.main --release -o shop
       - run: bash checks/all.sh ./shop bin/blackbox
+      - run: bash checks/add.sh bin/blackbox

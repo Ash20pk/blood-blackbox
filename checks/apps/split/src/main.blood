@@ -1,0 +1,27 @@
+/// An app of `http.Exchange`.
+namespace split
+
+layer Shop: http.Exchange needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/split", 1)?
+        b.add(.Get, "/broken", 2)?
+        b.add(.Get, "/stream", 3)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(r) { return .Reply(r) }
+        let total = std.num.parse_i64((std.sys.Fs.read_text("total.txt") ?? "0").trim()) ?? 0i64
+        match req.route_id {
+            // Bug: zero people.
+            1 => .Reply(http.Response.text(200, "${total / (std.num.parse_i64(std.text.from_utf8_lossy(req.body_bytes()).trim()) ?? 1i64)}\n"))
+            2 => .Reply(http.Response.text(500, "total is $total\n"))
+            _ => .Pull { head: http.ResponseHead { status: 200 } }
+        }
+    }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { out.push_bytes(b"streamed\n"); .Done }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, Shop } {
+        http.serve_exchange(8132)?
+    }
+}

@@ -161,11 +161,55 @@ pub fn kind_name(k: u8) -> str {
 /// `blackbox replay`, it runs the recorded request through the app and exits.
 pub fn replay_if_asked() needs { http.App, Box, std.sys.Stdio, std.sys.Process } {
     let .Some(c) = Box.crash() else { return }
+    before(c)
+    after(http.call_raw(c.request, http.Config {}).status)
+}
+
+/// [[replay_if_asked]] for an app served by `http.serve_exchange`.
+pub fn replay_exchange_if_asked() needs { http.Exchange, Box, std.sys.Stdio, std.sys.Process } {
+    let .Some(c) = Box.crash() else { return }
+    let .Some(req) = to_test_request(c.request) else { stop(4, "can't replay: the recorded request can't be read"); return }
+    before(c)
+    after(http.call_exchange(req, http.Config {}).status)
+}
+
+fn before(c: Crash) needs { std.sys.Stdio } {
     if c.hidden > 0 { std.sys.Stdio.eprintln("blackbox: ${c.hidden} ${if c.hidden == 1 { "secret was" } else { "secrets were" }} hidden, so code that checks them can behave differently") }
     if (c.problems & CUT) != 0 { std.sys.Stdio.eprintln("blackbox: the recording ran out of room, so the replay stops early") }
     if (c.problems & PARALLEL) != 0 { std.sys.Stdio.eprintln("blackbox: the request did several things at once, which isn't recorded yet") }
     std.sys.Stdio.eprintln(SAYS_REQUEST)
-    let status = http.call_raw(c.request, http.Config {}).status
+}
+
+fn after(status: u16) needs { std.sys.Stdio, std.sys.Process } {
     if status >= 500 { stop(5, "the app answered $status") }
     stop(0, "the app answered $status")
+}
+
+/// The recorded bytes as the kind of request `http.call_exchange` takes. It writes the length itself.
+pub fn to_test_request(raw: [u8]) -> Option<http.TestReq> {
+    let end: u64 = 0
+    while end + 4 <= raw.len() && !(raw[end] == '\r' && raw[end + 1] == '\n' && raw[end + 2] == '\r' && raw[end + 3] == '\n') { end += 1 }
+    if end + 4 > raw.len() { return .None }
+    let head = std.text.from_utf8_lossy(raw[0..end])
+    let lines: Vec<str> = []
+    for l in head.split("\r\n") { lines.push(l.clone()) }
+    let first: Vec<str> = []
+    for w in lines[0].split(" ") { first.push(w.clone()) }
+    if first.len() != 3 { return .None }
+    let method: http.Method = match first[0] {
+        "GET" => .Get, "POST" => .Post, "PUT" => .Put, "PATCH" => .Patch, "DELETE" => .Delete, "HEAD" => .Head, "OPTIONS" => .Options, _ => { return .None }
+    }
+    let req = http.TestReq.new(method, first[1])
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") ?? continue
+        let name: str = lines[i][0..colon].clone()
+        let value: str = lines[i][colon + 1..lines[i].len()].trim().clone()
+        match name.lower() {
+            "content-length" | "transfer-encoding" | "connection" | "expect" => ()
+            "host" => { req = (move req).host(value) }
+            _ => { req = (move req).header(name, value) }
+        }
+    }
+    if raw.len() > end + 4 { req = (move req).body_bytes(raw[end + 4..raw.len()]) }
+    .Some(req)
 }
