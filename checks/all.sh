@@ -45,6 +45,7 @@ fresh; cp "$E/crash.box" shop.box.part; cp "$E/crash.box" .shop.box.fail-500-GET
 ok 0 "$("$X" list 2>/dev/null | grep -c requests)" "half-saved failures aren't listed"
 "$A" 8124 1 > shop.log 2>&1 & P=$!; up 8124; kill $P; wait $P 2>/dev/null
 ok 0 "$(ls -A | grep -c '\.part$\|blood-tmp')" "and the next start clears them"
+ok "" "$(find . -name 'shop.box*' -perm -004)" "other users can't read a recording"
 
 fresh; mkdir sender; cp "$E/crash.box" sender/shop.box.crash-1
 BLACKBOX_PASSWORD=only-for-this-check "$X" serve --port 4611 > dashboard.log 2>&1 & P=$!; up 4611
