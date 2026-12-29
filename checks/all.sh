@@ -36,7 +36,8 @@ SHOP_FIXED=1 "$X" test "$A" > o.txt; ok 0 $? "and passes once it's fixed"
 for i in 1 2 3; do
   fresh; "$A" 8124 4 > shop.log 2>&1 & P=$!; up 8124
   ab -q -k -r -s 2 -n 300000 -c 32 http://127.0.0.1:8124/buy/5 > /dev/null 2>&1 & L=$!; sleep 0.7; kill -9 $P; wait $P $L 2>/dev/null
-  ok 4 "$("$X" list | grep -c requests)" "kill -9 number $i leaves 4 readable recordings"
+  N=$("$X" list | grep -c requests); ok 4 "$N" "kill -9 number $i leaves 4 readable recordings"
+  [ "$N" = 4 ] || { "$X" list; for f in shop.box.*-*; do "$X" show "$f"; done; cat shop.log; }
 done
 
 fresh; mkdir sender; cp "$E/crash.box" sender/shop.box.crash-1
