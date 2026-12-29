@@ -121,7 +121,9 @@ test "says so when it runs out of room or can't record something" {
         std.sys.Fs.write("$dir/big", big)?
         provide { blackbox.FileWith("$dir/a", "", 4096, blackbox.Hide {}) } { provide { blackbox.Rec.Clock, blackbox.Rec.Files } { blackbox.Box.begin(b"a"); let _ = std.sys.Fs.read("$dir/big") ?? Vec.new<u8>(); let _ = std.sys.Clock.now() } }
         provide { blackbox.File("$dir/b", "") } { provide { blackbox.Rec.Files } { blackbox.Box.begin(b"b"); let _ = blackbox.not_recorded("a test") } }
-        provide { blackbox.File("$dir/c", "") } { blackbox.Box.begin(b"c"); std.tasks.parallel_for(8) { _ => blackbox.Box.put(blackbox.K_CLOCK, blackbox.u64_bytes(1)) } }
+        // Each waits for the other, or a busy machine may run both on one thread.
+        let both = std.sync.Barrier.new(2)
+        provide { blackbox.File("$dir/c", "") } { blackbox.Box.begin(b"c"); std.tasks.parallel_for(2) { _ => let _ = both.wait(); blackbox.Box.put(blackbox.K_CLOCK, blackbox.u64_bytes(1)) } }
         // Two at once get a file each.
         provide { blackbox.File("$dir/d", "") } { provide { blackbox.Rec.Clock } { blackbox.Box.begin(b"d"); provide { std.sys.Host } { provide { blackbox.File("$dir/d", "") } { blackbox.Box.begin(b"e") } } } }
         assert blackbox.word(std.sys.Fs.read("$dir/a")?, blackbox.H_PROBLEMS) == blackbox.CUT
