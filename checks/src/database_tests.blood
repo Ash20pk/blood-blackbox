@@ -62,3 +62,46 @@ test "a database replays the same while it is off" {
         std.sys.Fs.remove_tree(dir)?
     }
 }
+
+priv fn start_up() -> str needs { sql.Db } {
+    let s = ""
+    s.push(try { "${sql.migrate([sql.Migration { version: 1, name: "first", up: "create table t (id int)" }])?}" } catch { e => "$e" })
+    s.push(try { "${sql.Db.run(.Auto, .Query, "select settings", [], 0)?}" } catch { e => "$e" })
+    s.push(try { "${sql.Db.run(.Auto, .Exec, "fail 5", [], 0)?}" } catch { e => "$e" })
+    s
+}
+
+test "start-up code gets its recorded answers, and nothing real" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blackbox-test4-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let file = "$dir/t.box"
+        let request = b"GET /again HTTP/1.1\r\n\r\n"
+        let live = provide { Db.Fake, blackbox.File(file, "") } {
+            provide { blackbox_sql.Rec.Db } {
+                let s = start_up()
+                blackbox.Box.begin(b"GET /first HTTP/1.1\r\n\r\n"); let _ = ask(); blackbox.Box.end(200)
+                blackbox.Box.begin(request)
+                "$s ${ask()}"
+            }
+        }
+        let .Some(c) = blackbox.Crash.read(std.sys.Fs.read(file)?) else { assert false; return }
+        assert c.request == request.to_vec()
+        assert c.start.len() > 0
+        // The same start-up.
+        let again = provide { Db.Off, blackbox.File(file, file) } { provide { blackbox_sql.Rec.Db } { let s = start_up(); blackbox.Box.begin(b""); "$s ${ask()}" } }
+        assert live == again
+        // A start-up with one more write, one more question and one step gone: still nothing real.
+        let changed = provide { Db.Off, blackbox.File(file, file) } {
+            provide { blackbox_sql.Rec.Db } {
+                assert sql.Db.run(.Auto, .Exec, "create table new", [], 0)? is .Exec { changes: 0 }
+                assert sql.Db.run(.Auto, .Query, "select new", [], 0)? is .Rows { .. }
+                assert (try sql.Db.run(.Auto, .Exec, "fail 5", [], 0)) is .Err(.Constraint)
+                blackbox.Box.begin(b"")
+                ask()
+            }
+        }
+        assert live.ends_with(changed)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

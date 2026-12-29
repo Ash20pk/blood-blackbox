@@ -1,6 +1,6 @@
 /// The `blackbox` command.
 Package {
-    name: "blackbox_cli", version: "0.3.0"
+    name: "blackbox_cli", version: "0.4.0"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "html", source: .Blood }

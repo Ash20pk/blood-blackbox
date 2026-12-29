@@ -2,10 +2,11 @@
 namespace blackbox_sql
 
 /// Records every statement and what came back, failures included. In a replay the database is never
-/// touched while a request runs: not read, not written, not even connected to.
+/// touched: not read, not written, not even connected to. That goes for start-up code too.
 pub layer Rec.Db: sql.Db needs { sql.Db, blackbox.Box } {
     fn dialect() -> sql.Dialect { sql.Db.dialect() }
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if blackbox.Box.starting() { return played_start(s, kind)? }
         if blackbox.Box.replaying() { return played(s)? }
         blackbox.Box.enter()
         let r = try sql.Db.run(tx, kind, s, params, stmt_id)
@@ -14,6 +15,10 @@ pub layer Rec.Db: sql.Db needs { sql.Db, blackbox.Box } {
     }
     fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
         let out = Vec.with_capacity<sql.BatchOut>(ops.len())
+        if blackbox.Box.starting() {
+            for op in ops { out.push(played_start(op.sql, op.kind)?) }
+            return out
+        }
         if blackbox.Box.replaying() {
             for op in ops { out.push(played(op.sql)?) }
             return out
@@ -31,10 +36,12 @@ pub layer Rec.Db: sql.Db needs { sql.Db, blackbox.Box } {
         }
     }
     fn exec_script(s: str) fails { sql.Error } {
+        if blackbox.Box.starting() { let _ = played_start(s, .Exec)?; return }
         if blackbox.Box.replaying() { let _ = played(s)?; return }
         noted_plain(s, try sql.Db.exec_script(s))?
     }
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if blackbox.Box.starting() { let _ = played_start("begin", .Exec)?; return 1 }
         if blackbox.Box.replaying() {
             return match played("begin")? { .Exec { changes } => changes.cast_unsigned(), _ => 0u64 }
         }
@@ -45,23 +52,55 @@ pub layer Rec.Db: sql.Db needs { sql.Db, blackbox.Box } {
         }
     }
     fn commit(tx_id: u64) fails { sql.Error } {
+        if blackbox.Box.starting() { let _ = played_start("commit", .Exec)?; return }
         if blackbox.Box.replaying() { let _ = played("commit")?; return }
         noted_plain("commit", try sql.Db.commit(tx_id))?
     }
     fn rollback(tx_id: u64) fails { sql.Error } {
+        if blackbox.Box.starting() { let _ = played_start("rollback", .Exec)?; return }
         if blackbox.Box.replaying() { let _ = played("rollback")?; return }
         noted_plain("rollback", try sql.Db.rollback(tx_id))?
     }
     fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
         let s = match op { .Save => "savepoint $seq", .Release => "release savepoint $seq", .Rollback => "rollback to savepoint $seq" }
+        if blackbox.Box.starting() { let _ = played_start(s, .Exec)?; return }
         if blackbox.Box.replaying() { let _ = played(s)?; return }
         noted_plain(s, try sql.Db.run_savepoint(tx_id, op, seq))?
     }
 }
 
+/// For a database opened further out than the recording. In a replay nothing gets past it: writes do nothing, questions get no rows. Otherwise it isn't there.
+pub layer Guard: sql.Db needs { sql.Db, std.sys.Env } {
+    let off: bool = replay_only()
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if off { nothing(kind) } else { sql.Db.run(tx, kind, s, params, stmt_id)? }
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if !off { return sql.Db.run_batch(tx, ops)? }
+        let out = Vec.with_capacity<sql.BatchOut>(ops.len())
+        for op in ops { out.push(nothing(op.kind)) }
+        out
+    }
+    fn exec_script(s: str) fails { sql.Error } { if !off { sql.Db.exec_script(s)? } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { if off { 1 } else { sql.Db.begin(mode)? } }
+    fn commit(tx_id: u64) fails { sql.Error } { if !off { sql.Db.commit(tx_id)? } }
+    fn rollback(tx_id: u64) fails { sql.Error } { if !off { sql.Db.rollback(tx_id)? } }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { if !off { sql.Db.run_savepoint(tx_id, op, seq)? } }
+}
+
+fn replay_only() -> bool needs { std.sys.Env } {
+    let asked = blackbox.asked()
+    asked.len() > 0 && !asked.starts_with(blackbox.REAL_START)
+}
+
+fn nothing(kind: sql.BatchKind) -> sql.BatchOut {
+    if kind is .Exec { .Exec { changes: 0 } } else { .Rows { rows: sql.Rows { columns: [], items: [] } } }
+}
+
 fn noted(s: str, move r: Result<sql.BatchOut, sql.Error>) -> sql.BatchOut needs { blackbox.Box } fails { sql.Error } {
     match move r {
-        .Ok(v) => { blackbox.Box.put(blackbox.K_DB, blackbox.DbAnswer.write(to_answer(s, v))); move v }
+        .Ok(v) => { blackbox.Box.put_early(blackbox.K_DB, blackbox.DbAnswer.write(to_answer(s, v))); move v }
         .Err(e) => { note_error(s, e); fail e }
     }
 }
@@ -84,7 +123,7 @@ fn note_error(s: str, e: sql.Error) needs { blackbox.Box } {
     b.push_bytes(blackbox.u64_bytes(code))
     b.push_bytes(blackbox.u64_bytes(more))
     b.push_bytes(std.bytes.of_str("${name_of(code)}: ${blackbox.Box.clean_sql(s)}"))
-    blackbox.Box.put(blackbox.K_DB_FAILED, b)
+    blackbox.Box.put_early(blackbox.K_DB_FAILED, b)
 }
 
 fn name_of(code: u64) -> str {
@@ -97,19 +136,36 @@ fn name_of(code: u64) -> str {
 /// The next recorded answer, which must belong to the same statement: rows of another one would
 /// make the replay lie.
 fn played(s: str) -> sql.BatchOut needs { blackbox.Box } fails { sql.Error } {
-    if blackbox.Box.peek() == blackbox.K_DB_FAILED {
-        let b = blackbox.Box.take(blackbox.K_DB_FAILED)
-        if b.len() < 16 { blackbox.Box.changed("a database failure can't be read"); fail .Internal }
-        let more = std.bytes.load_u64_le(b, 8)
-        match std.bytes.load_u64_le(b, 0) {
-            0 => fail .Connection, 1 => fail .Busy, 2 => fail .Timeout, 3 => fail .UniqueViolation, 4 => fail .ForeignKeyViolation
-            5 => fail .Constraint, 6 => fail .Syntax { at: more }, 7 => fail .NotFound, 8 => fail .Decode, 9 => fail .Transaction
-            10 => fail .MigrationMismatch { version: more.cast_signed() }, 11 => fail .Usage, _ => fail .Internal
-        }
-    }
+    if blackbox.Box.peek() == blackbox.K_DB_FAILED { fail to_error(blackbox.Box.take(blackbox.K_DB_FAILED)) }
     let .Some(a) = blackbox.DbAnswer.read(blackbox.Box.take(blackbox.K_DB)) else { blackbox.Box.changed("a database answer can't be read"); fail .Internal }
     let now = blackbox.Box.clean_sql(s)
     if a.sql != now { blackbox.Box.changed("it asked the database `${a.sql}`, now it asks `$now`") }
+    to_out(a)
+}
+
+/// Start-up code changes more often than the bug does (a new migration, say). So a statement that
+/// wasn't there when this was recorded doesn't end the replay: a write does nothing, a question gets
+/// no rows.
+fn played_start(s: str, kind: sql.BatchKind) -> sql.BatchOut needs { blackbox.Box } fails { sql.Error } {
+    if blackbox.Box.start_db(blackbox.Box.clean_sql(s)) is .Some(e) {
+        let (k, data) = e
+        if k == blackbox.K_DB_FAILED { fail to_error(data) }
+        if blackbox.DbAnswer.read(data) is .Some(a) { return to_out(a) }
+    }
+    nothing(kind)
+}
+
+fn to_error(b: [u8]) -> sql.Error {
+    if b.len() < 16 { return .Internal }
+    let more = std.bytes.load_u64_le(b, 8)
+    match std.bytes.load_u64_le(b, 0) {
+        0 => .Connection, 1 => .Busy, 2 => .Timeout, 3 => .UniqueViolation, 4 => .ForeignKeyViolation
+        5 => .Constraint, 6 => .Syntax { at: more }, 7 => .NotFound, 8 => .Decode, 9 => .Transaction
+        10 => .MigrationMismatch { version: more.cast_signed() }, 11 => .Usage, _ => .Internal
+    }
+}
+
+fn to_out(a: blackbox.DbAnswer) -> sql.BatchOut {
     if !a.is_rows { return .Exec { changes: a.changes } }
     let items = Vec.with_capacity<sql.Record>(a.rows.len())
     for r in a.rows {

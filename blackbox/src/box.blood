@@ -3,7 +3,9 @@
 ///
 /// A 128-byte head, then the answers. Head: 0 `BLACKBX2`, 8 room, 16 state (1 = handling a request),
 /// 24 length, 32 requests seen, 40 secrets hidden, 48 thread, 56 problems, 64 depth,
-/// 72 the status the app answered. State 2 is a kept copy of a request the app answered with a 5xx. An answer is a
+/// 72 the status the app answered, 80 size of the start-up part, 88 whether there is one (2 = part of
+/// it is missing), 96 secrets hidden in it. The start-up part comes first: what the app got from its
+/// database and from other websites before its first request. State 2 is a kept copy of a request the app answered with a 5xx. An answer is a
 /// word `kind | size << 8`, then its bytes padded to 8.
 namespace blackbox
 
@@ -19,6 +21,9 @@ pub const H_THREAD: u64 = 48
 pub const H_PROBLEMS: u64 = 56
 pub const H_DEPTH: u64 = 64
 pub const H_STATUS: u64 = 72
+pub const H_START: u64 = 80
+pub const H_HAS_START: u64 = 88
+pub const H_START_HIDDEN: u64 = 96
 
 pub const CUT: u64 = 1
 pub const PARALLEL: u64 = 2
@@ -59,6 +64,12 @@ pub shareable service Box {
     /// The app answered with `status`. A 5xx is kept in a file of its own.
     fn end(status: u16)
     fn put(kind: u8, data: [u8])
+    /// `put` that also counts while the app starts up, before its first request.
+    fn put_early(kind: u8, data: [u8])
+    /// Whether this is a replay that hasn't reached its request yet. Nothing real may be touched.
+    fn starting() -> bool
+    /// What the database answered `statement` at start-up: the kind of answer, and the answer.
+    fn start_db(statement: str) -> Option<(u8, Vec<u8>)>
     /// Starts an answer that may ask for other answers on its way. Those aren't recorded.
     fn enter()
     fn leave()
@@ -88,7 +99,10 @@ pub layer File(path: str, asked: str): Box needs { std.sys.Fs, std.sys.Clock, st
     let desk: Desk = desk_of(opened)
     fn begin(raw: [u8]) { if desk.replay { reel_switch(opened, true) } else { desk_begin(desk, raw) } }
     fn end(status: u16) { if desk.replay { reel_switch(opened, false) } else { desk_end(desk, path, status) } }
-    fn put(kind: u8, data: [u8]) { desk_put(desk, kind, data) }
+    fn put(kind: u8, data: [u8]) { desk_put(desk, kind, data, false) }
+    fn put_early(kind: u8, data: [u8]) { desk_put(desk, kind, data, true) }
+    fn starting() -> bool { desk.replay && reel_starting(opened) }
+    fn start_db(statement: str) -> Option<(u8, Vec<u8>)> { reel_start_db(opened, statement) }
     fn enter() { desk_depth(desk, true) }
     fn leave() { desk_depth(desk, false) }
     fn replaying() -> bool { desk.replay && reel_on(opened) }
@@ -107,7 +121,10 @@ pub layer FileWith(path: str, asked: str, room: u64, hide: Hide): Box needs { st
     let desk: Desk = desk_of(opened)
     fn begin(raw: [u8]) { if desk.replay { reel_switch(opened, true) } else { desk_begin(desk, raw) } }
     fn end(status: u16) { if desk.replay { reel_switch(opened, false) } else { desk_end(desk, path, status) } }
-    fn put(kind: u8, data: [u8]) { desk_put(desk, kind, data) }
+    fn put(kind: u8, data: [u8]) { desk_put(desk, kind, data, false) }
+    fn put_early(kind: u8, data: [u8]) { desk_put(desk, kind, data, true) }
+    fn starting() -> bool { desk.replay && reel_starting(opened) }
+    fn start_db(statement: str) -> Option<(u8, Vec<u8>)> { reel_start_db(opened, statement) }
     fn enter() { desk_depth(desk, true) }
     fn leave() { desk_depth(desk, false) }
     fn replaying() -> bool { desk.replay && reel_on(opened) }
@@ -120,7 +137,13 @@ pub layer FileWith(path: str, asked: str, room: u64, hide: Hide): Box needs { st
 }
 
 /// The recording `blackbox replay` asked this program to run again, or `""`.
-pub fn asked() -> str needs { std.sys.Env } { std.sys.Env.var("BLACKBOX_REPLAY") ?? "" }
+pub fn asked() -> str needs { std.sys.Env } {
+    let file = std.sys.Env.var("BLACKBOX_REPLAY") ?? ""
+    if file.len() > 0 && std.sys.Env.var("BLACKBOX_REAL_START") is .Some { "$REAL_START$file" } else { file }
+}
+
+/// In front of the file's name: start-up may use the real database and the real web.
+pub const REAL_START: str = "real-start:"
 
 /// What recording needs, with no lock to wait for.
 struct Desk { map: std.SharedRwHandle, room: u64, hide: Hide, replay: bool }
@@ -154,9 +177,13 @@ fn desk_close(move m: std.sync.Mutex<Opened>) needs { std.sys.Fs } {
 fn desk_open(path: str, room: u64, hide: Hide, asked: str) -> Opened needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let size = (std.num.max(room, 4096) + 4095) / 4096 * 4096
     if asked.len() > 0 {
+        let real = asked.starts_with(REAL_START)
+        let asked: str = if real { asked[REAL_START.len()..asked.len()].clone() } else { asked.clone() }
         let crash = Crash.read(std.sys.Fs.read(asked) ?? Vec.new<u8>())
         if crash is .None { stop(2, "no crashed or failed request in $asked") }
-        return Opened { map: std.SharedReadWriteMap.empty(), fd: only_one(asked), room: 0, hide: hide.clone(), reel: Reel.of(crash), crash }
+        let fd = only_one(asked)
+        std.sys.Stdio.eprintln(SAYS_START)
+        return Opened { map: std.SharedReadWriteMap.empty(), fd: move fd, room: 0, hide: hide.clone(), reel: Reel { real_start: real, ..Reel.of(crash) }, crash }
     }
     for n in 1..MOST_WORKERS + 1 {
         let name = if n == 1 { path.clone() } else { "$path.$n" }
@@ -195,6 +222,8 @@ fn claim(name: str, size: u64) -> (std.SharedReadWriteMap, std.os.Fd) needs { st
     let map = std.sys.mmap_shm_rw_fd(fd)?
     if map.handle().try_pin() is .Some(p) {
         let _ = p.store_u64_le(8, size)
+        let _ = p.store_u64_le(H_THREAD, std.perf.thread_id())
+        let _ = p.store_u64_le(H_HAS_START, 1)
         let _ = p.store_u64_le(0, MAGIC)
         p.release()
     }
@@ -220,7 +249,7 @@ fn keep(name: str, old: [u8]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 
 /// Whether `d` is a recording.
 pub fn is_recording(d: [u8]) -> bool {
-    d.len() >= HEAD && std.bytes.load_u64_le(d, 0) == MAGIC && word(d, H_LENGTH) <= d.len() - HEAD
+    d.len() >= HEAD && std.bytes.load_u64_le(d, 0) == MAGIC && word(d, H_LENGTH) <= d.len() - HEAD && word(d, H_START) <= word(d, H_LENGTH)
 }
 
 /// Whether `d` is a recording that stopped in the middle of a request.
@@ -234,16 +263,22 @@ pub fn word(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
 
 fn desk_begin(d: Desk, raw: [u8]) {
     if d.map.try_pin() is .Some(p) {
-        let _ = p.store_u64_le(H_LENGTH, 0)
-        let _ = p.store_u64_le(H_REQUESTS, p.load_u64_le(H_REQUESTS) + 1)
-        let _ = p.store_u64_le(H_HIDDEN, 0)
+        let seen = p.load_u64_le(H_REQUESTS)
+        if seen == 0 {
+            // The first request ends the start-up.
+            let _ = p.store_u64_le(H_START, p.load_u64_le(H_LENGTH))
+            let _ = p.store_u64_le(H_START_HIDDEN, p.load_u64_le(H_HIDDEN))
+        }
+        let _ = p.store_u64_le(H_LENGTH, p.load_u64_le(H_START))
+        let _ = p.store_u64_le(H_REQUESTS, seen + 1)
+        let _ = p.store_u64_le(H_HIDDEN, p.load_u64_le(H_START_HIDDEN))
         let _ = p.store_u64_le(H_THREAD, std.perf.thread_id())
         let _ = p.store_u64_le(H_PROBLEMS, 0)
         let _ = p.store_u64_le(H_DEPTH, 0)
         let _ = p.store_u64_le(H_STATE, 1)
         p.release()
     }
-    desk_put(d, K_REQUEST, raw)
+    desk_put(d, K_REQUEST, raw, false)
 }
 
 fn desk_end(d: Desk, path: str, status: u16) needs { std.sys.Fs, std.sys.Stdio } {
@@ -335,10 +370,12 @@ fn is_binary(data: [u8]) -> bool {
     false
 }
 
-fn desk_put(d: Desk, kind: u8, data: [u8]) {
+fn desk_put(d: Desk, kind: u8, data: [u8], early: bool) {
     if d.map.try_pin() is .Some(p) {
-        // Outside a request (the server's own loop) there is nothing to record.
-        if p.load_u64_le(H_STATE) == 1 {
+        let state = p.load_u64_le(H_STATE)
+        if early && state == 0 && p.load_u64_le(H_REQUESTS) == 0 { put_start(d, p, kind, data) }
+        // Outside a request (the server's own loop) there is nothing else to record.
+        if state == 1 {
             let flags = p.load_u64_le(H_PROBLEMS)
             let at = p.load_u64_le(H_LENGTH)
             if p.load_u64_le(H_THREAD) != std.perf.thread_id() {
@@ -350,22 +387,33 @@ fn desk_put(d: Desk, kind: u8, data: [u8]) {
                 let _ = p.store_u64_le(H_PROBLEMS, flags | CUT)
             } else {
                 if kind == K_UNSUPPORTED { let _ = p.store_u64_le(H_PROBLEMS, flags | UNSUPPORTED) }
-                let o = HEAD + at
-                if hides(kind) && !d.hide.off && !(kind == K_FILE && is_binary(data)) {
-                    // Secrets are covered in a private copy, so they never reach the file.
-                    let copy = Vec.with_capacity<u8>(data.len())
-                    copy.push_bytes(data)
-                    let n = hide_secrets(mut copy, d.hide)
-                    if n > 0 { let _ = p.store_u64_le(H_HIDDEN, p.load_u64_le(H_HIDDEN) + n) }
-                    store(p, o, kind, copy)
-                } else {
-                    store(p, o, kind, data)
-                }
-                let _ = p.store_u64_le(H_LENGTH, at + 8 + (data.len() + 7) / 8 * 8)
+                append(d, p, at, kind, data)
             }
         }
         p.release()
     }
+}
+
+/// Start-up may fill half the room, so a request always has the other half. Another thread's calls
+/// have no order, so they are left out; the replay answers them with nothing.
+fn put_start(d: Desk, p: std.SharedRwPin, kind: u8, data: [u8]) {
+    let at = p.load_u64_le(H_LENGTH)
+    if p.load_u64_le(H_THREAD) != std.perf.thread_id() || HEAD + at + 16 + data.len() > d.room / 2 { let _ = p.store_u64_le(H_HAS_START, 2) } else { append(d, p, at, kind, data) }
+}
+
+fn append(d: Desk, p: std.SharedRwPin, at: u64, kind: u8, data: [u8]) {
+    let o = HEAD + at
+    if hides(kind) && !d.hide.off && !(kind == K_FILE && is_binary(data)) {
+        // Secrets are covered in a private copy, so they never reach the file.
+        let copy = Vec.with_capacity<u8>(data.len())
+        copy.push_bytes(data)
+        let n = hide_secrets(mut copy, d.hide)
+        if n > 0 { let _ = p.store_u64_le(H_HIDDEN, p.load_u64_le(H_HIDDEN) + n) }
+        store(p, o, kind, copy)
+    } else {
+        store(p, o, kind, data)
+    }
+    let _ = p.store_u64_le(H_LENGTH, at + 8 + (data.len() + 7) / 8 * 8)
 }
 
 fn store(p: std.SharedRwPin, o: u64, kind: u8, data: [u8]) {

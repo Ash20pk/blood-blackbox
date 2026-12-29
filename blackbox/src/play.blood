@@ -5,6 +5,9 @@ namespace blackbox
 pub struct Crash {
     pub request: Vec<u8>
     pub answers: Vec<u8>
+    /// What the app received while it started up, and whether that was recorded (2: only partly).
+    pub start: Vec<u8>
+    pub has_start: u64
     pub hidden: u64
     pub problems: u64
     /// What the app answered, or 0 when it crashed.
@@ -13,38 +16,118 @@ pub struct Crash {
 
 /// Reads the crashed or failed request out of a recording.
 pub fn Crash.read(d: [u8]) -> Option<Crash> {
-    if (!interrupted(d) && !failed(d)) || word(d, H_LENGTH) < 8 { return .None }
+    if !interrupted(d) && !failed(d) { return .None }
     let end = HEAD + word(d, H_LENGTH)
-    let head = std.bytes.load_u64_le(d, HEAD)
+    let from = HEAD + word(d, H_START)
+    if from % 8 != 0 || from + 8 > end { return .None }
+    let head = std.bytes.load_u64_le(d, from)
     let n = head >> 8
-    if (head & 255) != K_REQUEST.to_u64() || n > end - HEAD - 8 { return .None }
-    let after = HEAD + 8 + (n + 7) / 8 * 8
+    if (head & 255) != K_REQUEST.to_u64() || n > end - from - 8 { return .None }
+    let after = from + 8 + (n + 7) / 8 * 8
     if after > end { return .None }
     let request = Vec.with_capacity<u8>(n)
-    request.push_bytes(d[HEAD + 8..HEAD + 8 + n])
+    request.push_bytes(d[from + 8..from + 8 + n])
     let answers = Vec.with_capacity<u8>(end - after)
     answers.push_bytes(d[after..end])
-    .Some(Crash { request, answers, hidden: word(d, H_HIDDEN), problems: word(d, H_PROBLEMS), status: if failed(d) { word(d, H_STATUS) } else { 0u64 } })
+    let start = Vec.with_capacity<u8>(from - HEAD)
+    start.push_bytes(d[HEAD..from])
+    .Some(Crash { request, answers, start, has_start: word(d, H_HAS_START), hidden: word(d, H_HIDDEN), problems: word(d, H_PROBLEMS), status: if failed(d) { word(d, H_STATUS) } else { 0u64 } })
 }
 
-struct Reel { data: Vec<u8>, at: u64, steps: u64, on: bool }
+/// Printed by a replay when it opens and when it reaches the request, so `blackbox replay` can tell an
+/// app that never got that far from one that crashed on the request. It leaves both lines out.
+pub const SAYS_START: str = "blackbox: replay: starting the app"
+pub const SAYS_REQUEST: str = "blackbox: replay: running the request"
+
+/// `begun` once the request runs. Before that, database and web answers come from `start`, each kind
+/// with its own place in it.
+struct Reel { data: Vec<u8>, at: u64, steps: u64, on: bool, begun: bool, start: Vec<u8>, has_start: u64, at_db: u64, at_web: u64, told: bool, real_start: bool }
 
 fn Reel.of(c: Option<Crash>) -> Reel {
-    let data = match c { .Some(c) => c.answers.clone(), .None => Vec.new<u8>() }
-    Reel { data, at: 0, steps: 0, on: false }
+    let (data, start, has_start) = match c { .Some(c) => (c.answers.clone(), c.start.clone(), c.has_start), .None => (Vec.new<u8>(), Vec.new<u8>(), 0u64) }
+    Reel { data, at: 0, steps: 0, on: false, begun: false, start, has_start, at_db: 0, at_web: 0, told: false, real_start: false }
 }
 
 fn reel_on(m: std.sync.Mutex<Opened>) -> bool { std.sync.Mutex.with<Opened, bool>(m) { mut o => o.reel.on } }
-fn reel_switch(m: std.sync.Mutex<Opened>, on: bool) { std.sync.Mutex.with<Opened, ()>(m) { mut o => o.reel.on = on } }
+fn reel_switch(m: std.sync.Mutex<Opened>, on: bool) { std.sync.Mutex.with<Opened, ()>(m) { mut o => o.reel.on = on; if on { o.reel.begun = true } } }
 
-fn reel_peek(m: std.sync.Mutex<Opened>) -> u8 {
-    std.sync.Mutex.with<Opened, u8>(m) { mut o => if o.reel.at + 8 > o.reel.data.len() { 255u8 } else { o.reel.data[o.reel.at] } }
+fn reel_starting(m: std.sync.Mutex<Opened>) -> bool { std.sync.Mutex.with<Opened, bool>(m) { mut o => !o.reel.begun && !o.reel.real_start } }
+
+/// The entry at `at`: its kind, its data, and where the next one starts.
+fn entry_at(d: [u8], at: u64) -> Option<(u8, Vec<u8>, u64)> {
+    if at + 8 > d.len() { return .None }
+    let h = std.bytes.load_u64_le(d, at)
+    let n = h >> 8
+    // A recording sent by someone else can claim any length.
+    if n > d.len() - at - 8 { return .None }
+    let out = Vec.with_capacity<u8>(n)
+    out.push_bytes(d[at + 8..at + 8 + n])
+    .Some(((h & 255).to_u8(), out, at + 8 + (n + 7) / 8 * 8))
+}
+
+/// Recordings from before 0.4 don't say what start-up received, and it mustn't be fetched for real.
+fn need_start(r: Reel) needs { std.sys.Process, std.sys.Stdio } {
+    if r.has_start == 0 { stop(4, "the app calls its database or a website while it starts, and this recording is too old to hold the answers. If that is safe here, `blackbox replay --real-start` makes those calls for real") }
+}
+
+/// Looks ahead for the same statement, because start-up code may have lost or gained a few since.
+fn reel_start_db(m: std.sync.Mutex<Opened>, statement: str) -> Option<(u8, Vec<u8>)> needs { std.sys.Process, std.sys.Stdio } {
+    std.sync.Mutex.with<Opened, Option<(u8, Vec<u8>)>>(m) { mut o =>
+        need_start(o.reel)
+        let at = o.reel.at_db
+        let found: Option<(u8, Vec<u8>)> = .None
+        while entry_at(o.reel.start, at) is .Some(e) {
+            let (kind, data, next) = e
+            at = next
+            if db_statement(kind, data) is .Some(s) { if s == statement { found = .Some((kind, data)); o.reel.at_db = at; break } }
+        }
+        if found is .None && !o.reel.told {
+            o.reel.told = true
+            std.sys.Stdio.eprintln("blackbox: while starting, the app asked the database something that isn't recorded, and got nothing back: `$statement`")
+        }
+        found
+    }
+}
+
+/// The statement a recorded database answer belongs to.
+fn db_statement(kind: u8, data: [u8]) -> Option<str> {
+    if kind == K_DB { return match DbAnswer.read(data) { .Some(a) => .Some(a.sql.clone()), .None => .None } }
+    if kind == K_DB_FAILED && data.len() >= 16 {
+        let s = std.text.from_utf8_lossy(data[16..data.len()])
+        let at = s.find(": ") ?? return .None
+        return .Some(s[at + 2..s.len()].clone())
+    }
+    .None
+}
+
+/// The next web answer from start-up.
+fn next_web(mut r: Reel) -> Option<(u8, Vec<u8>, u64)> {
+    let at = r.at_web
+    while entry_at(r.start, at) is .Some(e) {
+        if e.0 != K_DB && e.0 != K_DB_FAILED { return .Some(e) }
+        at = e.2
+    }
+    .None
+}
+
+fn reel_peek(m: std.sync.Mutex<Opened>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    std.sync.Mutex.with<Opened, u8>(m) { mut o =>
+        if !o.reel.begun { need_start(o.reel); return match next_web(mut o.reel) { .Some(e) => e.0, .None => 255u8 } }
+        if o.reel.at + 8 > o.reel.data.len() { 255u8 } else { o.reel.data[o.reel.at] }
+    }
 }
 
 /// Exit codes: 0 the code got past the crash, 2 no recording, 3 the code asked for something else
 /// than it did when it was recorded, 4 the request used something the black box can't record, 5 the app answered with a 5xx.
 fn reel_take(m: std.sync.Mutex<Opened>, kind: u8) -> Vec<u8> needs { std.sys.Process, std.sys.Stdio } {
     std.sync.Mutex.with<Opened, Vec<u8>>(m) { mut o =>
+        if !o.reel.begun {
+            need_start(o.reel)
+            let .Some(e) = next_web(mut o.reel) else { stop(3, "the app makes other web calls while it starts than when it was recorded"); return Vec.new<u8>() }
+            if e.0 != kind { stop(3, "the app makes other web calls while it starts than when it was recorded") }
+            o.reel.at_web = e.2
+            return e.1.clone()
+        }
         if o.reel.at + 8 > o.reel.data.len() { stop(0, "no crash: the code used all ${o.reel.steps} recorded answers and carried on") }
         let h = std.bytes.load_u64_le(o.reel.data, o.reel.at)
         let n = h >> 8
@@ -81,6 +164,7 @@ pub fn replay_if_asked() needs { http.App, Box, std.sys.Stdio, std.sys.Process }
     if c.hidden > 0 { std.sys.Stdio.eprintln("blackbox: ${c.hidden} ${if c.hidden == 1 { "secret was" } else { "secrets were" }} hidden, so code that checks them can behave differently") }
     if (c.problems & CUT) != 0 { std.sys.Stdio.eprintln("blackbox: the recording ran out of room, so the replay stops early") }
     if (c.problems & PARALLEL) != 0 { std.sys.Stdio.eprintln("blackbox: the request did several things at once, which isn't recorded yet") }
+    std.sys.Stdio.eprintln(SAYS_REQUEST)
     let status = http.call_raw(c.request, http.Config {}).status
     if status >= 500 { stop(5, "the app answered $status") }
     stop(0, "the app answered $status")

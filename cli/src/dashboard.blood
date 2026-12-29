@@ -80,7 +80,7 @@ layer Dashboard(app: str, password: str): http.App needs { std.sys.Fs, std.sys.E
         match req.route_id {
             3 => page(200, e.path, details(e, app, html""))
             4 => {
-                let r = replay_one(app, e.path)
+                let r = replay_one(app, e.path, false)
                 page(200, e.path, details(e, app, html"<h2 class='${tone(r.code)}'>${verdict(r)}</h2><pre>${r.said}</pre>"))
             }
             5 => { let _ = keep(e.path, ""); home_again() }
@@ -204,7 +204,7 @@ fn tests_page(app: str) -> html.Html needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     let (good, total): (u64, u64) = (0, 0)
     for e in recordings() {
         if !e.saved || app.len() == 0 { continue }
-        let r = replay_one(app, e.path)
+        let r = replay_one(app, e.path, false)
         total += 1
         if r.code == 0 { good += 1 }
         b.html(html"<tr><td><a href='/r/${e.id}'>${e.path}</a></td><td class='${tone(r.code)}'>${verdict(r)}</td></tr>")

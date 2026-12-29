@@ -3,7 +3,7 @@
 namespace blackbox_cli
 
 const HOME: str = "https://github.com/Ash20pk/blood-blackbox"
-const TAG: str = "v0.3.0"
+const TAG: str = "v0.4.0"
 const CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
 /// How often the compiler's advice is followed before giving up.
 const TRIES: u64 = 40
@@ -226,7 +226,7 @@ fn compile(p: Project) -> (bool, str) needs { std.sys.Process, std.sys.Env } { b
 
 fn blood(p: Project, dir: str, args: Vec<str>) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
     try {
-        let r = run(p.blood, args, dir, "BLACKBOX_ADD", "1")?
+        let r = run(p.blood, args, dir, [("BLACKBOX_ADD", "1")])?
         (r.status is .Code { code: 0 }, "${r.stdout}${r.stderr}")
     } catch { e => (false, "couldn't run the compiler `${p.blood}`: $e. Set BLOOD to where it is.") }
 }
@@ -349,7 +349,9 @@ fn make_plan(p: Project, sites: [u64], learned: Learned) -> Plan needs { std.sys
         }
         for s in found.services { if !tagged.contains(s) { tagged.push(s) } }
         for r in found.records { if !plan.records.contains(r) { plan.records.push(r.clone()) } }
-        site_edits(p, x, found, app_name(p, src.path), mut plan)
+        let far: Option<u64> = if p.database && sites.len() == 1 { database_around(p, x) } else { .None }
+        if p.database && far is .None && !x.items.any({ e => opens_db(p, x, e) }) { guard(p, x, mut plan) }
+        site_edits(p, x, found, far, app_name(p, src.path), mut plan)
     }
     for t in tagged { plan.edits.push(derive_edit(p, p.decls[t], "blackbox.Record", "records every answer of `${p.decls[t].name}`")) }
     for t in learned.json {
@@ -444,19 +446,89 @@ fn keeps_state(p: Project, d: Decl) -> bool {
     false
 }
 
-/// Splits one `provide` into three: what was there, the recording file, then the recorded app.
-fn site_edits(p: Project, x: Provide, found: Found, app: str, mut plan: Plan) {
+/// Whether this entry of a `provide` list is where `sql.Db` comes from.
+fn opens_db(p: Project, x: Provide, e: (u64, u64)) -> bool {
+    let src = p.sources[x.file]
+    let name = entry_name(src, e)
+    if find_decl(p.decls, "layer", name, src.ns) is .Some(i) { return p.decls[i].services.contains("sql.Db") }
+    if !name.starts_with("sql.") { return false }
+    // `sql.pg.Open`, `sql.sqlite.Memory`, but not `sql.SlowLog`.
+    name[4..name.len()].contains(".")
+}
+
+/// The `provide` around this one that opens the database, when nothing but other `provide` blocks is
+/// in between: a closure there could mean several workers, and each needs a recording of its own.
+fn database_around(p: Project, x: Provide) -> Option<u64> {
+    let m = p.sources[x.file].mask
+    let best: Option<u64> = .None
+    let start: u64 = 0
+    for i in 0..p.provides.len() {
+        let o = p.provides[i]
+        if o.file != x.file || o.body >= x.at || o.body_end < x.body_end || (best is .Some && o.body < start) { continue }
+        if o.items.any({ e => opens_db(p, o, e) }) { best = .Some(i); start = o.body }
+    }
+    let .Some(b) = best else { return .None }
+    let open: u64 = 0
+    for i in start + 1..x.at { if m[i] == '{' { open += 1 } else if m[i] == '}' { if open == 0 { return .None }; open -= 1 } }
+    let known: u64 = 0
+    for o in p.provides { if o.file == x.file && o.body > start && o.body < x.at && o.body_end > x.body_end { known += 1 } }
+    if open == known { .Some(b) } else { .None }
+}
+
+/// The database is opened somewhere the recording can't start, so what start-up asks isn't recorded.
+/// A guard right behind it keeps replays away from the real one.
+fn guard(p: Project, x: Provide, mut plan: Plan) needs { std.sys.Fs } {
+    let home = package_of(p, p.sources[x.file].path)
+    let done = false
+    for o in p.provides {
+        for e in o.items {
+            if !opens_db(p, o, e) { continue }
+            if package_of(p, p.sources[o.file].path) != home { continue }
+            done = true
+            if plan.edits.any({ q => q.file == o.file && q.at == e.1 }) { continue }
+            plan.edits.push(Edit { file: o.file, at: e.1, end: e.1, text: ", blackbox_sql.Guard", about: "keeps replays away from the real database" })
+        }
+    }
+    let w = if done { "The app opens its database before the recorded part, so what it asks while starting isn't recorded. In a replay those questions get no answer, instead of reaching the real database." } else { "The database is opened outside the part that is recorded. Anything the app asks it while it starts isn't recorded, and a replay really asks it again." }
+    if !plan.warnings.contains(w) { plan.warnings.push(w) }
+}
+
+/// Splits one `provide` into three: what was there, the recording file, then the recorded app. The
+/// recording starts right after the database is opened (`far`: in a `provide` further out), so that
+/// what the app asks it while starting is recorded too.
+fn site_edits(p: Project, x: Provide, found: Found, far: Option<u64>, app: str, mut plan: Plan) {
     let src = p.sources[x.file]
     let outer = Vec.new<str>()
     let inner = Vec.new<str>()
-    for r in found.records { inner.push(r.clone()) }
+    let opened = false
+    let database = "blackbox_sql.Rec.Db"
     for k in 0..x.items.len() {
         let (a, b) = x.items[k]
-        if found.inner.contains(k) { inner.push(src.text[a..b].clone()) } else { outer.push(src.text[a..b].clone()) }
+        let text: str = src.text[a..b].clone()
+        if found.inner.contains(k) { continue }
+        if opened { inner.push(text) } else { outer.push(text) }
+        if far is .None && opens_db(p, x, x.items[k]) { opened = true; inner.push(database.clone()) }
     }
+    for r in found.records { if r != database || (!opened && far is .None) { inner.push(r.clone()) } }
+    for k in 0..x.items.len() { if found.inner.contains(k) { let (a, b) = x.items[k]; inner.push(src.text[a..b].clone()) } }
     inner.push("blackbox.Requests")
     let pad = indent_of(src, x.at)
     let open = ""
+    if far is .Some(i) {
+        let o = p.provides[i]
+        let line = "${indent_of(src, o.at)}    "
+        plan.edits.push(Edit { file: o.file, at: o.body + 1, end: o.body + 1, text: "\n${line}provide { blackbox.File(\"$app.box\", blackbox.asked()) } { provide { $database } {", about: "records the database from here on, start-up included" })
+        if outer.len() > 0 { open.push("provide { ${join(outer)} } {\n$pad") }
+        open.push("provide { ${join(inner)} } {\n$pad    blackbox.replay_if_asked()")
+        let next = skip_blank(src.mask, x.body + 1)
+        let same_line = true
+        for i in x.body + 1..next { if src.mask[i] == '\n' { same_line = false } }
+        if same_line { open.push("\n$pad    ") }
+        plan.edits.push(Edit { file: x.file, at: x.at, end: if same_line { next } else { x.body + 1 }, text: open, about: "wraps the app" })
+        if outer.len() > 0 { plan.edits.push(Edit { file: x.file, at: x.body_end + 1, end: x.body_end + 1, text: " }", about: "" }) }
+        plan.edits.push(Edit { file: o.file, at: o.body_end, end: o.body_end, text: "} } ", about: "" })
+        return
+    }
     if outer.len() > 0 { open.push("provide { ${join(outer)} } {\n$pad") }
     open.push("provide { blackbox.File(\"$app.box\", blackbox.asked()) } {\n${pad}provide { ${join(inner)} } {\n$pad    blackbox.replay_if_asked()")
     let next = skip_blank(src.mask, x.body + 1)

@@ -6,7 +6,8 @@ pub layer Rec.Web: http.Client needs { http.Client, Box } {
     let cap: http.BodyMintCap = http.next_client_issuer()
 
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
-        if Box.replaying() {
+        if offline() {
+            if Box.starting() && Box.peek() == 255 { fail not_called(req) }
             if Box.peek() == K_WEB_ERROR { fail played_web_error(req.method, req.url) }
             let (status, headers) = played_head()
             return http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, 1, 1))
@@ -18,7 +19,7 @@ pub layer Rec.Web: http.Client needs { http.Client, Box } {
         r
     }
     fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
-        if Box.replaying() {
+        if offline() {
             if Box.peek() == K_WEB_ERROR { fail played_web_error(.Get, "") }
             let done = Box.peek() == K_WEB_LAST
             return http.ClientBodyChunk { data: Box.take(if done { K_WEB_LAST } else { K_WEB_BODY }), done }
@@ -26,24 +27,24 @@ pub layer Rec.Web: http.Client needs { http.Client, Box } {
         Box.enter()
         let c = try { http.Client.read_body(mut handle, max_bytes)? } catch { e => { Box.leave(); note_web_error(e); fail e } }
         Box.leave()
-        Box.put(if c.done { K_WEB_LAST } else { K_WEB_BODY }, c.data)
+        Box.put_early(if c.done { K_WEB_LAST } else { K_WEB_BODY }, c.data)
         c
     }
     fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
-        if Box.replaying() { let _ = http.BodyHandle.unpack(cap, move handle); return }
+        if offline() { let _ = http.BodyHandle.unpack(cap, move handle); return }
         Box.enter()
         defer Box.leave()
         http.Client.close_body(move handle)?
     }
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
-        if Box.replaying() { return played_all(reqs) }
+        if offline() { return played_all(reqs) }
         Box.enter()
         let all = http.Client.execute_all(reqs, max_in_flight)
         Box.leave()
-        Box.put(K_COUNT, u64_bytes(all.len()))
+        Box.put_early(K_COUNT, u64_bytes(all.len()))
         for r in all {
             match r {
-                .Ok(v) => { note_head(v.status, v.headers); Box.put(K_WEB_LAST, v.body) },
+                .Ok(v) => { note_head(v.status, v.headers); Box.put_early(K_WEB_LAST, v.body) },
                 .Err(e) => note_web_error(e),
             }
         }
@@ -51,7 +52,19 @@ pub layer Rec.Web: http.Client needs { http.Client, Box } {
     }
 }
 
+/// In a replay, also before the request: a start-up that charges a card must not do it again.
+priv fn offline() -> bool needs { Box } { Box.replaying() || Box.starting() }
+
+priv fn not_called(req: http.ClientRequest) -> http.ClientError {
+    .Request { method: req.method, url: req.url.clone(), kind: .Connect { detail: "a replay makes no web calls, and this one isn't in the recording" } }
+}
+
 priv fn played_all(reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { Box } {
+    if Box.starting() && Box.peek() == 255 {
+        let none = Vec.new<Result<http.ClientResponse, http.ClientError>>()
+        for req in reqs { none.push(.Err(not_called(req))) }
+        return none
+    }
     let n = std.bytes.load_u64_le(Box.take(K_COUNT), 0)
     if n != reqs.len() { Box.changed("it made $n web calls at once, now it makes ${reqs.len()}") }
     let out = Vec.new<Result<http.ClientResponse, http.ClientError>>()
@@ -67,7 +80,7 @@ priv fn played_all(reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse
 }
 
 priv fn note_head(status: u16, headers: http.ClientHeaders) needs { Box } {
-    Box.put(K_WEB_HEAD, u64_bytes(status.to_u64()))
+    Box.put_early(K_WEB_HEAD, u64_bytes(status.to_u64()))
     let b = Vec.new<u8>()
     for h in headers.entries() {
         b.push_bytes(std.bytes.of_str(h.name))
@@ -75,7 +88,7 @@ priv fn note_head(status: u16, headers: http.ClientHeaders) needs { Box } {
         b.push_bytes(h.value)
         b.push_bytes(b"\r\n")
     }
-    Box.put(K_WEB_HEADERS, b)
+    Box.put_early(K_WEB_HEADERS, b)
 }
 
 priv fn played_head() -> (u16, http.ClientHeaders) needs { Box } {
@@ -116,7 +129,7 @@ priv fn note_web_error(e: http.ClientError) needs { Box } {
     out.push_bytes(u64_bytes(a.len()))
     out.push_bytes(std.bytes.of_str(a))
     out.push_bytes(std.bytes.of_str(b))
-    Box.put(K_WEB_ERROR, out)
+    Box.put_early(K_WEB_ERROR, out)
 }
 
 priv fn played_web_error(method: http.Method, url: str) -> http.ClientError needs { Box } {
